@@ -167,7 +167,7 @@ export default function TasksPage() {
   const [filterAssigneeId, setFilterAssigneeId] = useState("");
   const [overdueOnly, setOverdueOnly] = useState(false);
   const [filterMode, setFilterMode] = useState<"all" | "my">("all");
-  const [sortBy, setSortBy] = useState<"created_desc" | "due_asc" | "updated_desc">("created_desc");
+  const [sortBy, setSortBy] = useState<"created_desc" | "due_asc" | "updated_desc" | "priority_desc">("updated_desc");
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
@@ -528,6 +528,13 @@ export default function TasksPage() {
         return;
       }
 
+      const rawDue = formData.due_date ? formData.due_date.trim() : "";
+      const hasDueTime = rawDue.includes("T") || rawDue.includes(":");
+      const normalizedDueDate = rawDue ? rawDue.split("T")[0].split(" ")[0] : null;
+      const normalizedStartDate = formData.start_date
+        ? formData.start_date.trim().split("T")[0].split(" ")[0]
+        : null;
+
       const payload = {
         company_id: currentCompany?.id || undefined,
         title: finalTitle,
@@ -535,8 +542,10 @@ export default function TasksPage() {
         assigned_to_id: formData.assigned_to_id || null,
         priority: formData.priority,
         status: formData.status,
-        start_date: formData.start_date || null,
-        due_date: formData.due_date || null,
+        start_date: normalizedStartDate,
+        due_date: normalizedDueDate,
+        deadline_type: hasDueTime ? "fixed_datetime" : undefined,
+        deadline_at: hasDueTime ? rawDue : undefined,
         related_asset_id: formData.related_asset_id || null,
         notes: formData.notes?.trim() || null,
         attachments: pendingAttachments.length > 0 ? pendingAttachments : (editingTask?.attachments || null),
@@ -611,6 +620,8 @@ export default function TasksPage() {
     setBroadcastLoading(true);
     setBroadcastError(null);
     try {
+      const rawBroadcastDue = broadcastData.due_date ? broadcastData.due_date.trim() : "";
+      const hasBroadcastDueTime = rawBroadcastDue.includes("T") || rawBroadcastDue.includes(":");
       const payload = {
         title: broadcastData.title.trim(),
         description: broadcastData.description.trim() || undefined,
@@ -618,9 +629,10 @@ export default function TasksPage() {
         broadcast_mode: broadcastData.broadcast_mode,
         recipient_ids: broadcastData.recipients.map((r) => r.id),
         accountable_id: broadcastData.broadcast_mode === "shared" ? (broadcastData.accountable_id || broadcastData.recipients[0]?.id) : undefined,
-        deadline_type: broadcastData.deadline_type,
+        deadline_type: hasBroadcastDueTime ? "fixed_datetime" : broadcastData.deadline_type,
         target_duration_minutes: broadcastData.target_duration_minutes,
-        due_date: broadcastData.due_date || undefined,
+        due_date: rawBroadcastDue ? rawBroadcastDue.split("T")[0].split(" ")[0] : undefined,
+        deadline_at: hasBroadcastDueTime ? rawBroadcastDue : undefined,
         notify_telegram: broadcastData.notify_telegram,
       };
       const res = await api.post<{ broadcast_group_id: string; mode: string }>("/tasks/broadcast", payload);
@@ -1299,12 +1311,13 @@ export default function TasksPage() {
               </label>
               <select
                 value={sortBy}
-                onChange={(e) => { setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc"); setPage(1); }}
+                onChange={(e) => { setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc" | "priority_desc"); setPage(1); }}
                 className="w-full bg-[var(--surface-2)] dark:bg-slate-800 border border-[var(--border)] dark:border-slate-700 p-3 text-xs rounded-xl outline-none focus:border-[#2563EB] text-[var(--text)] dark:text-slate-100"
               >
-                <option value="created_desc">الأحدث أولاً</option>
-                <option value="due_asc">الأقرب موعداً</option>
-                <option value="updated_desc">آخر تحديث</option>
+                <option value="updated_desc">آخر تحديث (الطابع الزمني)</option>
+                <option value="priority_desc">الأكثر إلحاحاً (الأولوية + التحديث)</option>
+                <option value="created_desc">الأحدث إنشاءً</option>
+                <option value="due_asc">الأقرب موعد استحقاق</option>
               </select>
             </div>
 
@@ -1528,6 +1541,21 @@ export default function TasksPage() {
                 <option value="High">مرتفع</option>
                 <option value="Medium">متوسط</option>
                 <option value="Low">منخفض</option>
+              </select>
+
+              {/* معيار الفرز والترتيب */}
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc" | "priority_desc");
+                  setPage(1);
+                }}
+                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+              >
+                <option value="updated_desc">الفرز: آخر تحديث</option>
+                <option value="priority_desc">الفرز: الأكثر إلحاحاً</option>
+                <option value="created_desc">الفرز: الأحدث إنشاءً</option>
+                <option value="due_asc">الفرز: الأقرب موعداً</option>
               </select>
 
               {/* Reset Filter Button */}

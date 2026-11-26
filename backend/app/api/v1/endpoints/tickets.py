@@ -15,6 +15,12 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.database import get_db
+from app.core.scope import (
+    apply_scope_filter,
+    assert_record_scope,
+    assert_ticket_voice_scope,
+    resolve_scope_context,
+)
 from app.core.rbac import (
     GranularPermission,
     get_effective_roles_for_granular,
@@ -84,6 +90,7 @@ from app.services.assignment import (
 )
 from app.services.audit_service import log_audit
 from app.services.idempotency_service import (
+    apply_created_desc_cursor,
     decode_cursor,
     encode_cursor,
     extract_idempotency_key,
@@ -185,8 +192,8 @@ def generate_ticket_number(company_id: uuid.UUID, db: Session) -> str:
 def _is_ticket_staff(user: User, company_id: uuid.UUID, db: Session) -> bool:
     if user.is_superadmin:
         return True
-    roles = get_effective_roles_for_granular(user, company_id, db)
-    return any(r in ("Super Admin", "Company Admin", "IT Manager", "IT Technician") for r in roles)
+    ctx = resolve_scope_context(db, user, company_id)
+    return ctx.is_it_staff
 
 
 def _validate_and_apply_ticket_transition(
@@ -244,7 +251,18 @@ def _validate_and_apply_ticket_transition(
     req_perm = edge.required_permission or (
         GranularPermission.TICKET_CLOSE if target_status in ("Closed", "Cancelled") else GranularPermission.TICKET_TRANSITION
     )
-    if not has_granular_permission(actor, req_perm, ticket.company_id, db):
+    is_requester_self_confirm_or_reopen = bool(
+        ticket.requester_id
+        and actor.employee_id
+        and ticket.requester_id == actor.employee_id
+        and (old_status, target_status) in {
+            ("Resolved", "Closed"),
+            ("Resolved", "Reopened"),
+            ("Resolved", "In Progress"),
+            ("Closed", "Reopened"),
+        }
+    )
+    if not is_requester_self_confirm_or_reopen and not has_granular_permission(actor, req_perm, ticket.company_id, db):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"ليس لديك صلاحية ({req_perm}) للانتقال إلى حالة ({target_status})",
@@ -412,15 +430,10 @@ def list_tickets(
                 except ValueError:
                     pass
 
-    query = db.query(HelpDeskTicket).filter(HelpDeskTicket.company_id == target_cid)
+    ctx = resolve_scope_context(db, current_user, target_cid)
+    query = apply_scope_filter(db.query(HelpDeskTicket), HelpDeskTicket, ctx)
     page_val = page if isinstance(page, int) else 1
     per_page_val = per_page if isinstance(per_page, int) else 20
-
-    # If simple employee role, only show their submitted tickets
-    user_roles = get_user_roles(current_user, db, company_id=target_cid)
-    if "Employee" in user_roles and len(user_roles) == 1 and not current_user.is_superadmin:
-        if current_user.employee_id:
-            query = query.filter(HelpDeskTicket.requester_id == current_user.employee_id)
 
     if branch_id and isinstance(branch_id, uuid.UUID):
         query = query.filter(HelpDeskTicket.branch_id == branch_id)
@@ -478,13 +491,7 @@ def list_tickets(
     sort_key = sort if isinstance(sort, str) else "created_desc"
     if cursor and isinstance(cursor, str) and sort_key == "created_desc":
         c_ts, c_id = decode_cursor(cursor)
-        if c_ts is not None:
-            query = query.filter(
-                or_(
-                    HelpDeskTicket.created_at < c_ts,
-                    and_(HelpDeskTicket.created_at == c_ts, HelpDeskTicket.id < c_id),
-                )
-            )
+        query = apply_created_desc_cursor(query, HelpDeskTicket, c_ts, c_id)
 
     if sort_key == "created_asc":
         order_by = (HelpDeskTicket.created_at.asc(), HelpDeskTicket.id.asc())
@@ -885,12 +892,8 @@ def get_tickets_summary(
 ):
     """Authoritative KPI summary for helpdesk tickets strictly scoped to company/branch/role."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
-    query = db.query(HelpDeskTicket).filter(HelpDeskTicket.company_id == target_cid)
-
-    user_roles = get_user_roles(current_user, db, company_id=target_cid)
-    if "Employee" in user_roles and len(user_roles) == 1 and not current_user.is_superadmin:
-        if current_user.employee_id:
-            query = query.filter(HelpDeskTicket.requester_id == current_user.employee_id)
+    ctx = resolve_scope_context(db, current_user, target_cid)
+    query = apply_scope_filter(db.query(HelpDeskTicket), HelpDeskTicket, ctx)
 
     if branch_id:
         query = query.filter(HelpDeskTicket.branch_id == branch_id)
@@ -988,6 +991,9 @@ def get_ticket_voice_file(
 
     if not target_path:
         raise HTTPException(status_code=404, detail="الملف الصوتي غير موجود")
+
+    ctx = resolve_scope_context(db, current_user, active_cid)
+    assert_ticket_voice_scope(db, clean_name, ctx)
 
     media_type = "audio/webm"
     if clean_name.endswith((".m4a", ".mp4")):
@@ -1635,20 +1641,14 @@ def get_ticket(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
 
-    user_roles = get_user_roles(current_user, db, company_id=ticket.company_id)
-    is_staff = any(r in ["Super Admin", "Company Admin", "IT Manager", "IT Technician"] for r in user_roles)
-    is_auditor = "Auditor" in user_roles
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية الوصول لهذه التذكرة")
 
-    # Non-staff Employee can only view their own tickets or tickets they watch
-    if not is_staff and not is_auditor and not current_user.is_superadmin:
-        is_watcher = (
-            db.query(TicketWatcher.id)
-            .filter(TicketWatcher.ticket_id == ticket.id, TicketWatcher.user_id == current_user.id)
-            .first()
-            is not None
-        )
-        if ticket.requester_id != current_user.employee_id and not is_watcher:
-            raise HTTPException(status_code=403, detail="ليس لديك صلاحية عرض هذه التذكرة")
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية عرض هذه التذكرة")
+
+    user_roles = list(ctx.effective_roles)
+    is_staff = any(r in ["Super Admin", "Company Admin", "IT Manager", "IT Technician"] for r in user_roles) or current_user.is_superadmin
 
     # Fetch comments: Filter out internal notes for non-staff employees!
     comment_query = db.query(TicketComment).filter(TicketComment.ticket_id == ticket.id)
@@ -1905,6 +1905,9 @@ def transition_ticket_endpoint(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية تعديل حالة هذه التذكرة")
 
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية تعديل حالة هذه التذكرة")
+
     idem_key = extract_idempotency_key(request)
     req_path = f"/api/v1/tickets/{ticket_id}/transition"
     if idem_key:
@@ -1965,17 +1968,10 @@ def list_ticket_events(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لسجل التذكرة")
 
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية عرض سجل هذه التذكرة")
     is_staff = _is_ticket_staff(current_user, ticket.company_id, db)
-    is_auditor = "Auditor" in get_effective_roles_for_granular(current_user, ticket.company_id, db)
-    if not is_staff and not is_auditor and not current_user.is_superadmin:
-        is_watcher = (
-            db.query(TicketWatcher.id)
-            .filter(TicketWatcher.ticket_id == ticket.id, TicketWatcher.user_id == current_user.id)
-            .first()
-            is not None
-        )
-        if ticket.requester_id != current_user.employee_id and not is_watcher:
-            raise HTTPException(status_code=403, detail="ليس لديك صلاحية عرض سجل هذه التذكرة")
+    is_auditor = "Auditor" in ctx.effective_roles
 
     q = db.query(TicketEvent).filter(
         TicketEvent.ticket_id == ticket.id,
@@ -2019,10 +2015,9 @@ def create_ticket_event(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية إضافة رد على هذه التذكرة")
 
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية التعليق على هذه التذكرة")
     is_staff = _is_ticket_staff(current_user, ticket.company_id, db)
-    if not is_staff and not current_user.is_superadmin:
-        if ticket.requester_id != current_user.employee_id:
-            raise HTTPException(status_code=403, detail="ليس لديك صلاحية التعليق على هذه التذكرة")
 
     idem_key = extract_idempotency_key(request)
     req_path = f"/api/v1/tickets/{ticket_id}/events"
@@ -2198,6 +2193,9 @@ def create_linked_task_from_ticket(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
 
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية الوصول لهذه التذكرة")
+
     idem_key = extract_idempotency_key(request)
     req_path = f"/api/v1/tickets/{ticket_id}/tasks"
     if idem_key:
@@ -2299,6 +2297,9 @@ def add_ticket_watcher(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
 
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية الوصول لهذه التذكرة")
+
     target_uid = payload.user_id or current_user.id
     if target_uid != current_user.id and not _is_ticket_staff(current_user, ticket.company_id, db):
         raise HTTPException(status_code=403, detail="يمكنك إضافة نفسك فقط كمتابع")
@@ -2343,6 +2344,9 @@ def remove_ticket_watcher(
         raise HTTPException(status_code=404, detail="التذكرة غير موجودة")
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
+
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية الوصول لهذه التذكرة")
     if user_id != current_user.id and not _is_ticket_staff(current_user, ticket.company_id, db):
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية إزالة هذا المتابع")
 
@@ -2374,6 +2378,30 @@ def update_ticket_status(
 
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية التعديل")
+
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية تعديل حالة هذه التذكرة")
+
+    if new_status == "Closed" and ticket.require_tasks_done_to_close:
+        open_linked = (
+            db.query(Task)
+            .filter(
+                Task.company_id == ticket.company_id,
+                Task.related_ticket_id == ticket.id,
+                ~Task.status.in_(CLOSED_TASK_STATUSES),
+            )
+            .count()
+        )
+        if open_linked > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "OPEN_LINKED_TASKS",
+                    "message_en": f"Cannot close ticket while {open_linked} linked task(s) remain open.",
+                    "message_ar": f"لا يمكن إغلاق التذكرة قبل إتمام المهام المرتبطة المفتوحة ({open_linked}).",
+                    "open_linked_tasks": open_linked,
+                },
+            )
 
     old_status = ticket.status
     ticket.status = new_status
@@ -2483,6 +2511,9 @@ def add_ticket_comment(
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
 
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية الوصول لهذه التذكرة")
+
     user_roles = get_user_roles(current_user, db, company_id=ticket.company_id)
     is_staff = any(r in ["Super Admin", "Company Admin", "IT Manager", "IT Technician"] for r in user_roles)
 
@@ -2535,6 +2566,9 @@ def convert_ticket_to_task(
 
     if not current_user.is_superadmin and ticket.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
+
+    ctx = resolve_scope_context(db, current_user, ticket.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, ticket, ctx, "ليس لديك صلاحية الوصول لهذه التذكرة")
 
     if assigned_to_id:
         validate_assignee(db, ticket.company_id, assigned_to_id)

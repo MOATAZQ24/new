@@ -231,9 +231,20 @@ export function HelpDeskInboxView({ onCreateNew }: HelpDeskInboxViewProps) {
         });
         const rows = Array.isArray(res.data) ? res.data : [];
         if (cursor) {
-          setTickets((prev) => [...prev, ...rows]);
+          setTickets((prev) => {
+            const seen = new Set(prev.map((item) => item.id));
+            const uniqueNew = rows.filter((item) => item?.id && !seen.has(item.id));
+            return [...prev, ...uniqueNew];
+          });
         } else {
-          setTickets(rows);
+          const seen = new Set<string>();
+          setTickets(
+            rows.filter((item) => {
+              if (!item?.id || seen.has(item.id)) return false;
+              seen.add(item.id);
+              return true;
+            })
+          );
         }
         const pg = res.pagination as { next_cursor?: string | null } | undefined;
         setNextCursor(pg?.next_cursor || null);

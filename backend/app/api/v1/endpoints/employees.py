@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.scope import apply_scope_filter, assert_record_scope, resolve_scope_context
 from app.core.security import (
     get_current_user,
     get_user_company_id,
@@ -70,6 +71,7 @@ def list_employees(
 ):
     """List employees with server-side company isolation, canonical Arabic/typo-tolerant search, and archive support."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    ctx = resolve_scope_context(db, current_user, target_cid)
     enterprise_service.ensure_canonical_five_branches(db, target_cid)
     parsed_branches = enterprise_service.parse_branch_ids_filter(db, target_cid, branch_id, branch_ids)
     status_str = status_filter if isinstance(status_filter, str) else None
@@ -86,6 +88,7 @@ def list_employees(
         multi_branch_only=bool(multi_branch_only) if not hasattr(multi_branch_only, "default") else False,
         include_archived=inc_arch,
         limit=500,
+        visible_employee_ids=None if ctx.is_tenant_scope else ctx.visible_employee_ids,
     )
     total = len(matched)
     start = (page - 1) * per_page
@@ -105,7 +108,8 @@ def get_employees_summary(
     from app.models.subscription import EmployeeSubscription
 
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
-    emps = db.query(Employee).filter(Employee.company_id == target_cid).all()
+    ctx = resolve_scope_context(db, current_user, target_cid)
+    emps = apply_scope_filter(db.query(Employee), Employee, ctx).all()
     active_emps = [e for e in emps if not getattr(e, "is_deleted", False) and e.employment_status != "Archived"]
     archived_emps = [e for e in emps if getattr(e, "is_deleted", False) or e.employment_status == "Archived"]
 
@@ -429,10 +433,11 @@ def get_employee(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="الموظف غير موجود")
-
-    # Company isolation
+    # Company isolation & record scope enforcement
     if not current_user.is_superadmin and emp.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى هذا الموظف")
+    ctx = resolve_scope_context(db, current_user, emp.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, emp, ctx, "ليس لديك صلاحية الوصول إلى هذا الموظف")
 
     # Get active assigned assets
     active_custody = (
@@ -494,6 +499,10 @@ def update_employee(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
+    ctx = resolve_scope_context(db, current_user, emp.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, emp, ctx, "ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
 
     if not current_user.is_superadmin and emp.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية التعديل على هذا الموظف")
@@ -675,6 +684,10 @@ def delete_employee(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
+    ctx = resolve_scope_context(db, current_user, emp.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, emp, ctx, "ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
 
     if not current_user.is_superadmin and emp.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية حذف هذا الموظف")
@@ -739,6 +752,10 @@ def restore_employee(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
+    ctx = resolve_scope_context(db, current_user, emp.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, emp, ctx, "ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
 
     if not current_user.is_superadmin and emp.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية استعادة هذا الموظف")
@@ -931,6 +948,10 @@ def list_employee_positions(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
+    ctx = resolve_scope_context(db, current_user, emp.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, emp, ctx, "ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
 
     positions = (
         db.query(EmployeeBranchAssignment)
@@ -986,6 +1007,10 @@ def add_employee_position(
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
+    ctx = resolve_scope_context(db, current_user, emp.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, emp, ctx, "ليس لديك صلاحية الوصول إلى مناصب هذا الموظف")
 
     # Validate target company and branch
     branch = db.query(Branch).filter(Branch.id == payload.branch_id, Branch.company_id == payload.company_id).first()

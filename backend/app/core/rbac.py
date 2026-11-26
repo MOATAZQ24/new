@@ -28,6 +28,7 @@ class Action:
     EXPORT = "export"
     MANAGE_ACCESS = "manage_access"
     REVEAL_SECRETS = "reveal_secrets"
+    VIEW_COSTS = "view_costs"
 
 
 # System Modules
@@ -68,6 +69,7 @@ ROLE_PERMISSION_MATRIX: Dict[str, Dict[str, Set[str]]] = {
             Action.EXPORT,
             Action.MANAGE_ACCESS,
             Action.REVEAL_SECRETS,
+            Action.VIEW_COSTS,
         }
         for m in [
             Module.DASHBOARD,
@@ -101,10 +103,10 @@ ROLE_PERMISSION_MATRIX: Dict[str, Dict[str, Set[str]]] = {
         Module.PROJECTS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
         Module.APPROVALS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.APPROVE, Action.EXPORT},
         Module.USERS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.MANAGE_ACCESS, Action.EXPORT},
-        Module.ASSETS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.EXPORT},
-        Module.CUSTODY: {Action.VIEW, Action.CREATE, Action.EDIT, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
-        Module.INFRASTRUCTURE: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.EXPORT},
-        Module.SUBSCRIPTIONS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.APPROVE, Action.EXPORT},
+        Module.ASSETS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.EXPORT, Action.VIEW_COSTS},
+        Module.CUSTODY: {Action.VIEW, Action.CREATE, Action.EDIT, Action.ASSIGN, Action.APPROVE, Action.EXPORT, Action.VIEW_COSTS},
+        Module.INFRASTRUCTURE: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.EXPORT, Action.VIEW_COSTS},
+        Module.SUBSCRIPTIONS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.APPROVE, Action.EXPORT, Action.VIEW_COSTS},
         Module.MAINTENANCE: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.APPROVE, Action.EXPORT},
         Module.TASKS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.EXPORT},
         Module.TICKETS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
@@ -123,10 +125,10 @@ ROLE_PERMISSION_MATRIX: Dict[str, Dict[str, Set[str]]] = {
         Module.PROJECTS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
         Module.APPROVALS: {Action.VIEW, Action.CREATE, Action.APPROVE, Action.EXPORT},
         Module.USERS: {Action.VIEW, Action.ASSIGN},
-        Module.ASSETS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.EXPORT},
-        Module.CUSTODY: {Action.VIEW, Action.CREATE, Action.EDIT, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
-        Module.INFRASTRUCTURE: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.EXPORT},
-        Module.SUBSCRIPTIONS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.APPROVE, Action.EXPORT},
+        Module.ASSETS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.EXPORT, Action.VIEW_COSTS},
+        Module.CUSTODY: {Action.VIEW, Action.CREATE, Action.EDIT, Action.ASSIGN, Action.APPROVE, Action.EXPORT, Action.VIEW_COSTS},
+        Module.INFRASTRUCTURE: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.EXPORT, Action.VIEW_COSTS},
+        Module.SUBSCRIPTIONS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.APPROVE, Action.EXPORT, Action.VIEW_COSTS},
         Module.MAINTENANCE: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.APPROVE, Action.EXPORT},
         Module.TASKS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.DELETE, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
         Module.TICKETS: {Action.VIEW, Action.CREATE, Action.EDIT, Action.ASSIGN, Action.APPROVE, Action.EXPORT},
@@ -189,10 +191,10 @@ ROLE_PERMISSION_MATRIX: Dict[str, Dict[str, Set[str]]] = {
         Module.PROJECTS: {Action.VIEW, Action.EXPORT},
         Module.APPROVALS: {Action.VIEW, Action.EXPORT},
         Module.USERS: {Action.VIEW, Action.EXPORT},
-        Module.ASSETS: {Action.VIEW, Action.EXPORT},
-        Module.CUSTODY: {Action.VIEW, Action.EXPORT},
-        Module.INFRASTRUCTURE: {Action.VIEW, Action.EXPORT},
-        Module.SUBSCRIPTIONS: {Action.VIEW, Action.EXPORT},
+        Module.ASSETS: {Action.VIEW, Action.EXPORT, Action.VIEW_COSTS},
+        Module.CUSTODY: {Action.VIEW, Action.EXPORT, Action.VIEW_COSTS},
+        Module.INFRASTRUCTURE: {Action.VIEW, Action.EXPORT, Action.VIEW_COSTS},
+        Module.SUBSCRIPTIONS: {Action.VIEW, Action.EXPORT, Action.VIEW_COSTS},
         Module.MAINTENANCE: {Action.VIEW, Action.EXPORT},
         Module.TASKS: {Action.VIEW, Action.EXPORT},
         Module.TICKETS: {Action.VIEW, Action.EXPORT},
@@ -303,6 +305,7 @@ class GranularPermission:
     WORKFLOW_MANAGE = "workflow:manage"
     MACRO_MANAGE = "macro:manage"
     WORKLOAD_VIEW = "workload:view"
+    FINANCE_VIEW_COSTS = "finance:view_costs"
 
 
 ALL_GRANULAR_PERMISSIONS: Set[str] = {
@@ -324,6 +327,7 @@ ALL_GRANULAR_PERMISSIONS: Set[str] = {
     GranularPermission.WORKFLOW_MANAGE,
     GranularPermission.MACRO_MANAGE,
     GranularPermission.WORKLOAD_VIEW,
+    GranularPermission.FINANCE_VIEW_COSTS,
 }
 
 GRANULAR_ROLE_PERMISSIONS: Dict[str, Set[str]] = {
@@ -356,13 +360,13 @@ GRANULAR_ROLE_PERMISSIONS: Dict[str, Set[str]] = {
         GranularPermission.TICKET_VIEW,
         GranularPermission.TASK_VIEW,
         GranularPermission.WORKLOAD_VIEW,
+        GranularPermission.FINANCE_VIEW_COSTS,
     },
 }
 
 
 def get_effective_roles_for_granular(user: User, company_id: Optional[uuid.UUID], db: Session) -> List[str]:
-    """Resolve effective roles for granular checks, honoring per-company role first
-    and falling back to UserRole when membership exists without a per-company role_id."""
+    """Resolve effective roles for granular checks strictly within the active company context."""
     if user.is_superadmin:
         return ["Super Admin"]
 
@@ -380,6 +384,7 @@ def get_effective_roles_for_granular(user: User, company_id: Optional[uuid.UUID]
             return []
         if membership.role:
             return [membership.role.name]
+        return ["Employee"]
 
     user_roles = db.query(UserRole).filter(UserRole.user_id == user.id).all()
     roles = [ur.role.name for ur in user_roles if ur.role]

@@ -76,14 +76,17 @@ def can_view_confidential_hr(user: User, company_id: uuid.UUID, db: Session) -> 
 
 
 def can_view_employee_self_or_staff(user: User, employee: Employee, company_id: uuid.UUID, db: Session) -> bool:
-    """Verify company isolation and allow self-service or authorized directory access."""
+    """Verify company isolation and allow self-service, direct manager team scope, or authorized directory staff."""
+    from app.core.scope import is_record_in_scope, resolve_scope_context
+
     if not user.is_superadmin and employee.company_id != company_id:
         return False
     if user.employee_id == employee.id:
         return True
     if user.employee and user.employee.person_id and employee.person_id and user.employee.person_id == employee.person_id:
         return True
-    return has_module_permission(user, Module.EMPLOYEES, Action.VIEW, company_id, db)
+    ctx = resolve_scope_context(db, user, company_id)
+    return is_record_in_scope(db, employee, ctx)
 
 
 def ensure_canonical_internal_companies(db: Session) -> List[Company]:
@@ -166,13 +169,32 @@ def resolve_canonical_branch_name(raw_name: Optional[str]) -> str:
     return CANONICAL_BRANCH_NAMES[2]
 
 
+_CANONICAL_BRANCHES_CACHE: Dict[uuid.UUID, float] = {}
+_CANONICAL_BRANCHES_TTL_SEC = 300.0
+
+
 def ensure_canonical_five_branches(db: Session, company_id: uuid.UUID) -> List[Branch]:
     """Ensure the 5 canonical physical locations exist and the company has exactly the 5 active operational branches.
 
     Safely reconciles legacy branch aliases (e.g. 'الفرع الرئيسي', 'الرياض الرئيسي', 'فرع العليا')
     onto the 5 canonical branches and re-points any orphaned foreign keys so zero historical data is lost.
     """
+    import time as _time
+
+    now_ts = _time.monotonic()
+    cached_at = _CANONICAL_BRANCHES_CACHE.get(company_id)
+    if cached_at is not None and (now_ts - cached_at) < _CANONICAL_BRANCHES_TTL_SEC:
+        active_branches = (
+            db.query(Branch)
+            .filter(Branch.company_id == company_id, Branch.status == "Active")
+            .all()
+        )
+        by_name = {b.branch_name: b for b in active_branches if b.branch_name in CANONICAL_BRANCH_NAMES}
+        if len(by_name) == len(CANONICAL_BRANCH_NAMES):
+            return [by_name[name] for name in CANONICAL_BRANCH_NAMES]
+
     # 1. Ensure shared PhysicalBranchLocation master rows exist
+    dirty = False
     existing_locs = {loc.canonical_code: loc for loc in db.query(PhysicalBranchLocation).all()}
     for code, display_name, city, addr in CANONICAL_BRANCH_SPEC:
         if code not in existing_locs:
@@ -185,10 +207,13 @@ def ensure_canonical_five_branches(db: Session, company_id: uuid.UUID) -> List[B
             )
             db.add(loc)
             existing_locs[code] = loc
-        else:
+            dirty = True
+        elif existing_locs[code].display_name != display_name or not existing_locs[code].is_active:
             existing_locs[code].display_name = display_name
             existing_locs[code].is_active = True
-    db.flush()
+            dirty = True
+    if dirty:
+        db.flush()
 
     name_to_loc = {display_name: existing_locs[code] for code, display_name, _, _ in CANONICAL_BRANCH_SPEC}
 
@@ -206,8 +231,11 @@ def ensure_canonical_five_branches(db: Session, company_id: uuid.UUID) -> List[B
     # First pass: claim exact canonical matches
     for br in company_branches:
         if br.branch_name in CANONICAL_BRANCH_NAMES and br.branch_name not in canonical_map:
-            br.status = "Active"
-            br.physical_branch_id = name_to_loc[br.branch_name].id
+            loc_id = name_to_loc[br.branch_name].id
+            if br.status != "Active" or br.physical_branch_id != loc_id:
+                br.status = "Active"
+                br.physical_branch_id = loc_id
+                dirty = True
             canonical_map[br.branch_name] = br
         else:
             duplicates_or_legacy.append(br)
@@ -224,6 +252,7 @@ def ensure_canonical_five_branches(db: Session, company_id: uuid.UUID) -> List[B
             br.status = "Active"
             canonical_map[mapped_name] = br
             duplicates_or_legacy.remove(br)
+            dirty = True
 
     # Third pass: create any remaining missing canonical branches for this company
     for code, display_name, city, addr in CANONICAL_BRANCH_SPEC:
@@ -239,13 +268,16 @@ def ensure_canonical_five_branches(db: Session, company_id: uuid.UUID) -> List[B
             db.add(new_br)
             db.flush()
             canonical_map[display_name] = new_br
+            dirty = True
 
-    # Fourth pass: safely re-point ALL references from any extra legacy/duplicate branch rows and archive them
+    # Fourth pass: safely re-point ALL references from any extra un-archived legacy/duplicate branch rows and archive them
     for extra_br in duplicates_or_legacy:
         target_name = resolve_canonical_branch_name(extra_br.branch_name)
         target_br = canonical_map[target_name]
+        loc_id = name_to_loc[target_name].id
+        if extra_br.status == "Archived" and extra_br.physical_branch_id == loc_id:
+            continue
         if extra_br.id != target_br.id:
-            # Merge EmployeeBranchAssignment safely without violating (employee_id, company_id, branch_id) uniqueness
             extra_assigns = (
                 db.query(EmployeeBranchAssignment)
                 .filter(EmployeeBranchAssignment.branch_id == extra_br.id)
@@ -284,46 +316,47 @@ def ensure_canonical_five_branches(db: Session, company_id: uuid.UUID) -> List[B
                 CompanyMembership,
             ):
                 db.query(model).filter(model.branch_id == extra_br.id).update({"branch_id": target_br.id})
-            extra_br.physical_branch_id = name_to_loc[target_name].id
+            extra_br.physical_branch_id = loc_id
             extra_br.status = "Archived"
+            dirty = True
 
-    # Also ensure any assets or employees with NULL branch_id in this company default to 'الرياض – العليا'
-    default_olaya = canonical_map[CANONICAL_BRANCH_NAMES[2]]
-    db.query(Employee).filter(Employee.company_id == company_id, Employee.branch_id == None).update(  # noqa: E711
-        {"branch_id": default_olaya.id}
-    )
-    db.query(TechnicalAsset).filter(TechnicalAsset.company_id == company_id, TechnicalAsset.branch_id == None).update(  # noqa: E711
-        {"branch_id": default_olaya.id}
-    )
+    if dirty:
+        default_olaya = canonical_map[CANONICAL_BRANCH_NAMES[2]]
+        db.query(Employee).filter(Employee.company_id == company_id, Employee.branch_id == None).update(  # noqa: E711
+            {"branch_id": default_olaya.id}
+        )
+        db.query(TechnicalAsset).filter(TechnicalAsset.company_id == company_id, TechnicalAsset.branch_id == None).update(  # noqa: E711
+            {"branch_id": default_olaya.id}
+        )
 
-    # Backfill person_id & primary EmployeeBranchAssignment rows idempotently
-    emps = db.query(Employee).filter(Employee.company_id == company_id).all()
-    existing_primary = {
-        row[0]
-        for row in db.query(EmployeeBranchAssignment.employee_id)
-        .filter(EmployeeBranchAssignment.company_id == company_id, EmployeeBranchAssignment.status == "Active")
-        .all()
-    }
-    for emp in emps:
-        if not emp.person_id:
-            emp.person_id = uuid.uuid4()
-        if emp.branch_id and emp.id not in existing_primary:
-            db.add(
-                EmployeeBranchAssignment(
-                    employee_id=emp.id,
-                    company_id=company_id,
-                    branch_id=emp.branch_id,
-                    department_id=emp.department_id,
-                    job_title=emp.job_title,
-                    is_primary=True,
-                    status="Active",
+        emps = db.query(Employee).filter(Employee.company_id == company_id).all()
+        existing_primary = {
+            row[0]
+            for row in db.query(EmployeeBranchAssignment.employee_id)
+            .filter(EmployeeBranchAssignment.company_id == company_id, EmployeeBranchAssignment.status == "Active")
+            .all()
+        }
+        for emp in emps:
+            if not emp.person_id:
+                emp.person_id = uuid.uuid4()
+            if emp.branch_id and emp.id not in existing_primary:
+                db.add(
+                    EmployeeBranchAssignment(
+                        employee_id=emp.id,
+                        company_id=company_id,
+                        branch_id=emp.branch_id,
+                        department_id=emp.department_id,
+                        job_title=emp.job_title,
+                        is_primary=True,
+                        status="Active",
+                    )
                 )
-            )
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
+    _CANONICAL_BRANCHES_CACHE[company_id] = now_ts
     return [canonical_map[name] for name in CANONICAL_BRANCH_NAMES]
 
 
@@ -486,9 +519,10 @@ def search_canonical_directory(
     multi_branch_only: bool = False,
     include_archived: bool = False,
     limit: int = 100,
+    visible_employee_ids: Optional[ Any ] = None,
 ) -> List[Dict[str, Any]]:
     """Unified employee directory search supporting multi-branch assignments, Arabic normalization, and RapidFuzz."""
-    from sqlalchemy import or_
+    from sqlalchemy import false, or_
 
     effective_branches = list(branch_ids or [])
     if branch_id and branch_id not in effective_branches:
@@ -505,6 +539,11 @@ def search_canonical_directory(
         )
         .filter(Employee.company_id == company_id)
     )
+    if visible_employee_ids is not None:
+        if len(visible_employee_ids) == 0:
+            query = query.filter(false())
+        else:
+            query = query.filter(Employee.id.in_(visible_employee_ids))
 
     if isinstance(status_filter, str) and status_filter == "Archived":
         query = query.filter(or_(Employee.is_deleted == True, Employee.employment_status == "Archived"))

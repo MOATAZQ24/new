@@ -8,9 +8,10 @@ import uuid
 from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
+from app.core.scope import apply_scope_filter, assert_record_scope, resolve_scope_context
 from app.core.security import get_current_user, get_user_company_id, require_role, resolve_company_scope
 from app.core.rbac import require_permission, Module, Action
 from app.core.response import success_response, paginate
@@ -37,7 +38,8 @@ def list_custody(
 ):
     """List asset custody records with filtering."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
-    query = db.query(AssetCustody).filter(AssetCustody.company_id == target_cid)
+    ctx = resolve_scope_context(db, current_user, target_cid)
+    query = apply_scope_filter(db.query(AssetCustody), AssetCustody, ctx)
 
     if employee_id:
         query = query.filter(AssetCustody.employee_id == employee_id)
@@ -48,7 +50,12 @@ def list_custody(
 
     total = query.count()
     records = (
-        query.order_by(AssetCustody.assignment_date.desc())
+        query.options(
+            joinedload(AssetCustody.asset),
+            joinedload(AssetCustody.employee),
+            joinedload(AssetCustody.assigner),
+        )
+        .order_by(AssetCustody.assignment_date.desc())
         .offset((page - 1) * per_page)
         .limit(per_page)
         .all()
@@ -382,6 +389,9 @@ def get_custody_receipt(
 
     if not current_user.is_superadmin and custody.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لإيصال هذه العهدة")
+
+    ctx = resolve_scope_context(db, current_user, custody.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, custody, ctx, "ليس لديك صلاحية الوصول لإيصال هذه العهدة")
 
     asset = custody.asset
     emp = custody.employee
