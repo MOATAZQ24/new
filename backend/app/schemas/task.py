@@ -116,7 +116,10 @@ class TaskBroadcastCreate(BaseModel):
     description: Optional[str] = None
     priority: str = "Medium"
     broadcast_mode: str = "individual"  # individual, shared, announcement
-    recipient_ids: List[uuid.UUID]
+    # Target audience: employees (explicit list), department, branch, or company (all active employees)
+    target_type: str = "employees"
+    recipient_ids: List[uuid.UUID] = []
+    department_id: Optional[uuid.UUID] = None
     accountable_id: Optional[uuid.UUID] = None  # for shared mode
     deadline_type: str = "duration"
     target_duration_minutes: Optional[int] = None
@@ -124,6 +127,7 @@ class TaskBroadcastCreate(BaseModel):
     deadline_at: Optional[datetime] = None
     company_id: Optional[uuid.UUID] = None
     branch_id: Optional[uuid.UUID] = None
+    attachments: Optional[Any] = None
     notify_telegram: bool = True
 
     @model_validator(mode="before")

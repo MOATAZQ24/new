@@ -65,6 +65,7 @@ import TaskAnalyticsView from "@/components/tasks/TaskAnalyticsView";
 import { TaskWorkloadView } from "@/components/work-management/TaskWorkloadView";
 import { workApi } from "@/lib/workApi";
 import RelativeScheduler from "@/components/tasks/RelativeScheduler";
+import { BroadcastAssignmentForm } from "@/components/tasks/BroadcastAssignmentForm";
 import { MobileToolbar } from "@/components/mobile/MobileToolbar";
 import { MobileFilterSheet } from "@/components/mobile/MobileFilterSheet";
 import { MobileTaskCard } from "@/components/mobile/MobileTaskCard";
@@ -188,32 +189,8 @@ export default function TasksPage() {
   const [showAdvancedVoiceFields, setShowAdvancedVoiceFields] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Broadcast & Fast Assignment (Phase 2 & 3)
-  const [broadcastData, setBroadcastData] = useState<{
-    title: string;
-    description: string;
-    priority: string;
-    broadcast_mode: "individual" | "shared" | "announcement";
-    recipients: EmployeeOption[];
-    accountable_id: string;
-    deadline_type: "duration" | "fixed_datetime";
-    target_duration_minutes: number;
-    due_date: string;
-    notify_telegram: boolean;
-  }>({
-    title: "",
-    description: "",
-    priority: "Medium",
-    broadcast_mode: "individual",
-    recipients: [],
-    accountable_id: "",
-    deadline_type: "duration",
-    target_duration_minutes: 4320,
-    due_date: "",
-    notify_telegram: true,
-  });
-  const [broadcastLoading, setBroadcastLoading] = useState(false);
-  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  // Broadcast & Fast Assignment initial mode (clean modular form)
+  const [broadcastInitialMode, setBroadcastInitialMode] = useState<"individual" | "shared" | "announcement">("individual");
   const [detailModal, setDetailModal] = useState(false);
   const [selectedTask, setSelectedTask] = useState<TaskDetail | null>(null);
   const [newComment, setNewComment] = useState("");
@@ -303,13 +280,13 @@ export default function TasksPage() {
       case "broadcast":
         setEditingTask(null);
         setCreateMode("broadcast");
-        setBroadcastData((prev) => ({ ...prev, broadcast_mode: "individual" }));
+        setBroadcastInitialMode("individual");
         setCreateModal(true);
         break;
       case "announcement":
         setEditingTask(null);
         setCreateMode("broadcast");
-        setBroadcastData((prev) => ({ ...prev, broadcast_mode: "announcement" }));
+        setBroadcastInitialMode("announcement");
         setCreateModal(true);
         break;
       case "template":
@@ -604,63 +581,6 @@ export default function TasksPage() {
       toast.error(msg);
     } finally {
       setCreateLoading(false);
-    }
-  };
-
-  const handleBroadcastSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (broadcastData.recipients.length === 0) {
-      setBroadcastError("يرجى اختيار موظف واحد على الأقل في قائمة المستلمين");
-      return;
-    }
-    if (!broadcastData.title.trim()) {
-      setBroadcastError("يرجى كتابة عنوان المهمة أو التعميم");
-      return;
-    }
-    setBroadcastLoading(true);
-    setBroadcastError(null);
-    try {
-      const rawBroadcastDue = broadcastData.due_date ? broadcastData.due_date.trim() : "";
-      const hasBroadcastDueTime = rawBroadcastDue.includes("T") || rawBroadcastDue.includes(":");
-      const payload = {
-        title: broadcastData.title.trim(),
-        description: broadcastData.description.trim() || undefined,
-        priority: broadcastData.priority,
-        broadcast_mode: broadcastData.broadcast_mode,
-        recipient_ids: broadcastData.recipients.map((r) => r.id),
-        accountable_id: broadcastData.broadcast_mode === "shared" ? (broadcastData.accountable_id || broadcastData.recipients[0]?.id) : undefined,
-        deadline_type: hasBroadcastDueTime ? "fixed_datetime" : broadcastData.deadline_type,
-        target_duration_minutes: broadcastData.target_duration_minutes,
-        due_date: rawBroadcastDue ? rawBroadcastDue.split("T")[0].split(" ")[0] : undefined,
-        deadline_at: hasBroadcastDueTime ? rawBroadcastDue : undefined,
-        notify_telegram: broadcastData.notify_telegram,
-      };
-      const res = await api.post<{ broadcast_group_id: string; mode: string }>("/tasks/broadcast", payload);
-      const msg = res.message || "تم تنفيذ البث وتوزيع المهام بنجاح!";
-      setToastMessage(msg);
-      toast.success(msg);
-      setTimeout(() => setToastMessage(null), 6000);
-      setCreateModal(false);
-      setBroadcastData({
-        title: "",
-        description: "",
-        priority: "Medium",
-        broadcast_mode: "individual",
-        recipients: [],
-        accountable_id: "",
-        deadline_type: "duration",
-        target_duration_minutes: 4320,
-        due_date: "",
-        notify_telegram: true,
-      });
-      setPage(1);
-      loadTasks();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "فشل تنفيذ البث";
-      setBroadcastError(msg);
-      toast.error(msg);
-    } finally {
-      setBroadcastLoading(false);
     }
   };
 
@@ -1154,7 +1074,7 @@ export default function TasksPage() {
               onClick={() => {
                 setEditingTask(null);
                 setCreateMode("broadcast");
-                setBroadcastData((prev) => ({ ...prev, broadcast_mode: "individual" }));
+                setBroadcastInitialMode("individual");
                 setCreateModal(true);
               }}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-bold rounded-xl border border-primary/20 bg-primary/10 dark:bg-primary/15 text-primary hover:bg-primary/20 transition-colors shadow-2xs cursor-pointer"
@@ -1960,214 +1880,18 @@ export default function TasksPage() {
           )}
 
           {createMode === "broadcast" && !editingTask ? (
-            <form onSubmit={handleBroadcastSubmit} className="space-y-4">
-              {broadcastError && (
-                <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm flex items-start gap-2">
-                  <span className="font-bold shrink-0">خطأ:</span>
-                  <span className="leading-relaxed">{broadcastError}</span>
-                </div>
-              )}
-
-              {/* Mode Selector */}
-              <div>
-                <label className="block text-xs font-bold text-[var(--text-2)] mb-2">نمط البث والإسناد:</label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setBroadcastData({ ...broadcastData, broadcast_mode: "individual" })}
-                    className={`p-3 rounded-xl border text-right transition cursor-pointer ${
-                      broadcastData.broadcast_mode === "individual"
-                        ? "border-[#2563EB] bg-[#2563EB]/5 text-[#1D4ED8] ring-1 ring-[#2563EB]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <div className="font-bold text-xs mb-0.5">فردي متعدد (Individual)</div>
-                    <div className="text-[11px] text-[var(--text-3)]">إنشاء مهمة مستقلة لكل موظف مع منع التكرار</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBroadcastData({ ...broadcastData, broadcast_mode: "shared" })}
-                    className={`p-3 rounded-xl border text-right transition cursor-pointer ${
-                      broadcastData.broadcast_mode === "shared"
-                        ? "border-[#2563EB] bg-[#2563EB]/5 text-[#1D4ED8] ring-1 ring-[#2563EB]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <div className="font-bold text-xs mb-0.5">مهمة مشتركة (Shared RACI)</div>
-                    <div className="text-[11px] text-[var(--text-3)]">مهمة واحدة بفريق عمل ومسؤول أول محدد</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBroadcastData({ ...broadcastData, broadcast_mode: "announcement" })}
-                    className={`p-3 rounded-xl border text-right transition cursor-pointer ${
-                      broadcastData.broadcast_mode === "announcement"
-                        ? "border-[#2563EB] bg-[#2563EB]/5 text-[#1D4ED8] ring-1 ring-[#2563EB]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <div className="font-bold text-xs mb-0.5">تعميم إداري (Announcement)</div>
-                    <div className="text-[11px] text-[var(--text-3)]">إشعار فوري عاجل دون إنشاء مهمة عمل</div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Title & Description */}
-              <div>
-                <label className="block text-xs font-bold text-[var(--text-2)] mb-1">
-                  {broadcastData.broadcast_mode === "announcement" ? "عنوان التعميم الإداري *" : "عنوان المهمة الجماعية *"}
-                </label>
-                <input
-                  type="text"
-                  value={broadcastData.title}
-                  onChange={(e) => setBroadcastData({ ...broadcastData, title: e.target.value })}
-                  placeholder={broadcastData.broadcast_mode === "announcement" ? "مثال: تعميم بخصوص تحديث سياسات الأمن السيبراني" : "مثال: فحص وتحديث أجهزة قسم العمليات"}
-                  required
-                  className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-[var(--text-2)] mb-1">تفاصيل التوجيه / الوصف:</label>
-                <textarea
-                  value={broadcastData.description}
-                  onChange={(e) => setBroadcastData({ ...broadcastData, description: e.target.value })}
-                  rows={3}
-                  placeholder="اكتب التوجيهات الفنية أو تفاصيل الإسناد هنا..."
-                  className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                />
-              </div>
-
-              {/* Recipient Picker */}
-              <div className="space-y-2">
-                <label className="block text-xs font-bold text-[var(--text-2)]">
-                  إضافة مستلمين ({broadcastData.recipients.length} محدد):
-                </label>
-                <EmployeeCombobox
-                  value=""
-                  onChange={(emp) => {
-                    if (emp && !broadcastData.recipients.some((r) => r.id === emp.id)) {
-                      setBroadcastData({
-                        ...broadcastData,
-                        recipients: [...broadcastData.recipients, emp],
-                      });
-                    }
-                  }}
-                />
-
-                {/* Selected Recipient Badges */}
-                {broadcastData.recipients.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 p-2 bg-[var(--surface-2)] rounded-lg border border-[var(--border)] max-h-36 overflow-y-auto">
-                    {broadcastData.recipients.map((emp) => (
-                      <span
-                        key={emp.id}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-[var(--surface)] border border-[var(--border)] rounded-full text-xs font-medium text-[var(--text)] shadow-2xs"
-                      >
-                        <span>{emp.full_name}</span>
-                        {emp.is_telegram_linked && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setBroadcastData({
-                              ...broadcastData,
-                              recipients: broadcastData.recipients.filter((r) => r.id !== emp.id),
-                            })
-                          }
-                          className="text-[var(--text-3)] hover:text-rose-600 font-bold ml-0.5 cursor-pointer"
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* For Shared mode: Pick Accountable Owner */}
-              {broadcastData.broadcast_mode === "shared" && broadcastData.recipients.length > 0 && (
-                <div>
-                  <label className="block text-xs font-bold text-[var(--text-2)] mb-1">المسؤول الأول المعتمد (Accountable Owner):</label>
-                  <select
-                    value={broadcastData.accountable_id || broadcastData.recipients[0]?.id}
-                    onChange={(e) => setBroadcastData({ ...broadcastData, accountable_id: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                  >
-                    {broadcastData.recipients.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.full_name} ({r.job_title || "فني"})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {/* Priority & Deadline Policies */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-[var(--text-2)] mb-1">مستوى الأولوية:</label>
-                  <select
-                    value={broadcastData.priority}
-                    onChange={(e) => {
-                      const p = e.target.value;
-                      const durMap: Record<string, number> = { Critical: 60, Urgent: 240, High: 1440, Medium: 4320, Low: 10080 };
-                      setBroadcastData({
-                        ...broadcastData,
-                        priority: p,
-                        target_duration_minutes: durMap[p] || 4320,
-                      });
-                    }}
-                    className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                  >
-                    <option value="Critical">طارئ (مستهدف: ساعة واحدة)</option>
-                    <option value="Urgent">عاجل (مستهدف: 4 ساعات)</option>
-                    <option value="High">مرتفع (مستهدف: 24 ساعة)</option>
-                    <option value="Medium">متوسط (مستهدف: 3 أيام)</option>
-                    <option value="Low">منخفض (مستهدف: 7 أيام)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[var(--text-2)] mb-1">المدة المستهدفة للإنجاز (دقيقة):</label>
-                  <input
-                    type="number"
-                    value={broadcastData.target_duration_minutes}
-                    onChange={(e) => setBroadcastData({ ...broadcastData, target_duration_minutes: Number(e.target.value) })}
-                    className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                  />
-                </div>
-              </div>
-
-              {/* Telegram Notification */}
-              <label className="flex items-center gap-2 p-3 bg-[var(--surface-2)] rounded-lg border border-[var(--border)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={broadcastData.notify_telegram}
-                  onChange={(e) => setBroadcastData({ ...broadcastData, notify_telegram: e.target.checked })}
-                  className="rounded text-[#2563EB] focus:ring-[#2563EB]"
-                />
-                <span className="text-xs font-medium text-[var(--text-2)]">
-                  إرسال إشعار فوري عبر Telegram لكافة الموظفين المرتبطين
-                </span>
-              </label>
-
-              {/* Actions */}
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-[var(--border)]">
-                <button
-                  type="button"
-                  onClick={() => setCreateModal(false)}
-                  className="px-4 py-2 text-sm font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] rounded-lg cursor-pointer"
-                >
-                  إلغاء
-                </button>
-                <button
-                  type="submit"
-                  disabled={broadcastLoading || broadcastData.recipients.length === 0}
-                  className="px-5 py-2 text-sm font-bold text-white bg-[#1D4ED8] hover:bg-[#2563EB] disabled:opacity-50 rounded-lg shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
-                >
-                  {broadcastLoading && <span className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />}
-                  {broadcastLoading ? "جاري تنفيذ البث..." : `تنفيذ البث (${broadcastData.recipients.length} مستلم)`}
-                </button>
-              </div>
-            </form>
+            <BroadcastAssignmentForm
+              companyId={currentCompany?.id}
+              initialMode={broadcastInitialMode}
+              onCancel={() => setCreateModal(false)}
+              onSuccess={(msg) => {
+                setToastMessage(msg);
+                setTimeout(() => setToastMessage(null), 6000);
+                setCreateModal(false);
+                setPage(1);
+                loadTasks();
+              }}
+            />
           ) : (
             <form onSubmit={handleCreateTask} className="space-y-4">
               {createError && (

@@ -1183,3 +1183,223 @@ def delete_employee_position(
     )
 
     return success_response(message="تم حذف المنصب الوظيفي بنجاح")
+
+
+# ── Unified Employee Access, Role & Telegram Management (Admin Profile Panel) ──
+
+class EmployeeAccessUpdate(__import__("pydantic").BaseModel):
+    role_name: Optional[str] = None
+    account_status: Optional[str] = None  # Active | Suspended | Inactive
+    # Optional creation of linked user account when employee does not have one yet
+    create_account: bool = False
+    username: Optional[str] = None
+    email: Optional[str] = None
+    password: Optional[str] = None
+    # Optional quick Telegram notifications toggle
+    telegram_notifications_enabled: Optional[bool] = None
+
+
+_ASSIGNABLE_ROLES = ["Employee", "IT Technician", "IT Manager", "Company Admin", "Auditor"]
+
+
+@router.get("/{employee_id}/access")
+def get_employee_access_profile(
+    employee_id: uuid.UUID,
+    current_user: User = Depends(require_permission(Module.USERS, Action.VIEW)),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Return an employee's linked login account, company role, and Telegram link summary for Admin management."""
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى صلاحيات هذا الموظف")
+
+    linked_user = db.query(User).filter(User.employee_id == emp.id, User.is_deleted == False).first()  # noqa: E712
+    company_role: Optional[str] = None
+    membership_status: Optional[str] = None
+    if linked_user:
+        mem = db.query(CompanyMembership).filter(
+            CompanyMembership.user_id == linked_user.id,
+            CompanyMembership.company_id == emp.company_id,
+        ).first()
+        if mem:
+            membership_status = mem.status
+            if mem.role:
+                company_role = mem.role.name
+        if not company_role:
+            roles_list = get_user_roles(linked_user, db, emp.company_id)
+            company_role = roles_list[0] if roles_list else "Employee"
+
+    tlink = db.query(TelegramUserLink).filter(
+        TelegramUserLink.employee_id == emp.id,
+        TelegramUserLink.company_id == emp.company_id,
+    ).first()
+
+    return success_response(
+        data={
+            "employee_id": str(emp.id),
+            "full_name": emp.full_name,
+            "email": emp.email,
+            "has_user_account": linked_user is not None,
+            "user": (
+                {
+                    "id": str(linked_user.id),
+                    "username": linked_user.username,
+                    "email": linked_user.email,
+                    "account_status": linked_user.account_status,
+                    "is_superadmin": bool(linked_user.is_superadmin),
+                    "role_name": company_role or "Employee",
+                    "membership_status": membership_status or "Active",
+                    "last_login": linked_user.last_login,
+                }
+                if linked_user
+                else None
+            ),
+            "telegram": {
+                "is_verified": bool(tlink and tlink.is_verified),
+                "telegram_username": tlink.telegram_username if (tlink and tlink.is_verified) else None,
+                "notifications_enabled": bool(tlink.notifications_enabled) if tlink else False,
+                "data_scope": tlink.data_scope if tlink else "Self",
+                "allowed_modules": (tlink.allowed_modules or []) if tlink else [],
+            },
+            "available_roles": _ASSIGNABLE_ROLES,
+            "can_edit_access": current_user.is_superadmin or any(
+                r in ("Super Admin", "Company Admin") for r in get_user_roles(current_user, db, emp.company_id)
+            ),
+        }
+    )
+
+
+@router.put("/{employee_id}/access")
+def update_employee_access_profile(
+    employee_id: uuid.UUID,
+    payload: EmployeeAccessUpdate,
+    current_user: User = Depends(require_permission(Module.USERS, Action.EDIT)),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Create or update an employee's linked account role, status, and Telegram notification toggle from their profile."""
+    emp = db.query(Employee).filter(Employee.id == employee_id).first()
+    if not emp:
+        raise HTTPException(status_code=404, detail="الموظف غير موجود")
+    if not current_user.is_superadmin and emp.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية تعديل صلاحيات هذا الموظف")
+
+    actor_roles = get_user_roles(current_user, db, emp.company_id)
+    if not current_user.is_superadmin and "Company Admin" not in actor_roles:
+        raise HTTPException(status_code=403, detail="تعديل الأدوار والصلاحيات يتطلب صلاحية مدير النظام أو مدير الشركة")
+
+    target_role_name = (payload.role_name or "").strip() or None
+    if target_role_name and target_role_name not in _ASSIGNABLE_ROLES:
+        raise HTTPException(status_code=400, detail="الدور الوظيفي المحدد غير صالح")
+
+    linked_user = db.query(User).filter(User.employee_id == emp.id, User.is_deleted == False).first()  # noqa: E712
+    temp_password: Optional[str] = None
+
+    if not linked_user:
+        if not payload.create_account:
+            if payload.telegram_notifications_enabled is None:
+                raise HTTPException(status_code=400, detail="الموظف لا يملك حساب دخول بعد؛ يرجى تفعيل خيار إنشاء الحساب أولاً")
+        else:
+            u_name = (payload.username or "").strip()
+            u_email = (payload.email or emp.email or "").strip()
+            if not u_name or not u_email:
+                raise HTTPException(status_code=400, detail="اسم المستخدم والبريد الإلكتروني مطلوبان لإنشاء الحساب")
+            if db.query(User).filter(User.username == u_name).first():
+                raise HTTPException(status_code=400, detail="اسم المستخدم مسجل مسبقاً")
+            if db.query(User).filter(User.email == u_email).first():
+                raise HTTPException(status_code=400, detail="البريد الإلكتروني مسجل لحساب آخر")
+            raw_pw = (payload.password or "").strip() or f"Ig!{secrets.token_hex(5)}"
+            if not (payload.password or "").strip():
+                temp_password = raw_pw
+            linked_user = User(
+                employee_id=emp.id,
+                username=u_name,
+                email=u_email,
+                password_hash=hash_password(raw_pw),
+                account_status=payload.account_status or "Active",
+                is_superadmin=False,
+                must_change_password=True,
+                is_deleted=False,
+            )
+            db.add(linked_user)
+            db.flush()
+            # Link any existing TelegramUserLink to the new user_id
+            db.query(TelegramUserLink).filter(TelegramUserLink.employee_id == emp.id).update({"user_id": linked_user.id})
+
+    if linked_user:
+        if linked_user.is_superadmin and not current_user.is_superadmin:
+            raise HTTPException(status_code=403, detail="لا يمكن تعديل حساب مدير النظام الأعلى (Super Admin)")
+
+        if payload.account_status in ("Active", "Suspended", "Inactive"):
+            linked_user.account_status = payload.account_status
+            if payload.account_status != "Active":
+                from app.models.user import UserSession
+                db.query(UserSession).filter(UserSession.user_id == linked_user.id).update({"is_active": False})
+
+        if payload.password and payload.password.strip() and not payload.create_account:
+            linked_user.password_hash = hash_password(payload.password.strip())
+            linked_user.must_change_password = True
+
+        if target_role_name:
+            role_obj = db.query(Role).filter(Role.name == target_role_name).first()
+            if not role_obj:
+                role_obj = Role(name=target_role_name, is_system_role=True)
+                db.add(role_obj)
+                db.flush()
+
+            mem = db.query(CompanyMembership).filter(
+                CompanyMembership.user_id == linked_user.id,
+                CompanyMembership.company_id == emp.company_id,
+            ).first()
+            if mem:
+                mem.role_id = role_obj.id
+                mem.status = "Active" if (linked_user.account_status == "Active") else mem.status
+            else:
+                db.add(
+                    CompanyMembership(
+                        user_id=linked_user.id,
+                        company_id=emp.company_id,
+                        branch_id=emp.branch_id,
+                        role_id=role_obj.id,
+                        status="Active",
+                        is_default=True,
+                        assigned_by=current_user.id,
+                        assigned_at=datetime.utcnow(),
+                    )
+                )
+
+            # Sync legacy UserRole if this is their primary company
+            db.query(UserRole).filter(UserRole.user_id == linked_user.id).delete()
+            db.add(UserRole(user_id=linked_user.id, role_id=role_obj.id))
+
+    if payload.telegram_notifications_enabled is not None:
+        tlink = db.query(TelegramUserLink).filter(
+            TelegramUserLink.employee_id == emp.id,
+            TelegramUserLink.company_id == emp.company_id,
+        ).first()
+        if tlink:
+            tlink.notifications_enabled = bool(payload.telegram_notifications_enabled)
+
+    db.commit()
+    log_audit(
+        db=db,
+        action="UPDATE_EMPLOYEE_ACCESS",
+        resource_type="Employee",
+        resource_id=str(emp.id),
+        user_id=current_user.id,
+        company_id=emp.company_id,
+        new_values={
+            "role_name": target_role_name,
+            "account_status": payload.account_status,
+            "created_account": bool(payload.create_account),
+            "telegram_notifications_enabled": payload.telegram_notifications_enabled,
+        },
+    )
+
+    resp: dict = {"employee_id": str(emp.id), "role_name": target_role_name}
+    if temp_password:
+        resp["temporary_password"] = temp_password
+    return success_response(data=resp, message="تم تحديث صلاحيات وإعدادات وصول الموظف بنجاح")

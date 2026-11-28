@@ -79,6 +79,7 @@ from app.services.sla_service import apply_sla_to_task
 from app.services.telegram_service import enqueue_task_notification
 from app.services import task_service
 from app.services.task_assignment import search_assignees, validate_assignee, eligible_expression
+from app.services.broadcast_targets import resolve_broadcast_recipients
 from app.services import task_workflow as wf
 from app.services.work_management_defaults import ensure_workflow_transitions
 from sqlalchemy import func, and_, or_
@@ -1812,10 +1813,90 @@ for _action in ("complete", "clarify", "reopen", "cancel"):
 
 # ── Broadcast & Deadline Intelligence (Phase 2 & 3) ──────────────────────
 
+_BROADCAST_ROLES = ["Super Admin", "Company Admin", "IT Manager", "IT Technician"]
+
+
+class _BroadcastPreviewBody(__import__("pydantic").BaseModel):
+    target_type: str = "employees"
+    recipient_ids: List[uuid.UUID] = []
+    department_id: Optional[uuid.UUID] = None
+    branch_id: Optional[uuid.UUID] = None
+    company_id: Optional[uuid.UUID] = None
+
+
+@router.post("/broadcast/preview")
+def preview_broadcast_recipients(
+    payload: _BroadcastPreviewBody,
+    current_user: User = Depends(require_role(_BROADCAST_ROLES)),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Resolve who will receive a broadcast before sending it (same resolver as the real send)."""
+    target_cid = resolve_company_scope(current_user, active_cid, payload.company_id)
+    recipients = resolve_broadcast_recipients(
+        db, target_cid, payload.target_type,
+        recipient_ids=payload.recipient_ids, department_id=payload.department_id, branch_id=payload.branch_id,
+    )
+    emp_ids = [e.id for e in recipients]
+    linked = set()
+    if emp_ids:
+        linked = {
+            r[0] for r in db.query(TelegramUserLink.employee_id).filter(
+                TelegramUserLink.company_id == target_cid,
+                TelegramUserLink.employee_id.in_(emp_ids),
+                TelegramUserLink.is_verified == True,  # noqa: E712
+            ).all()
+        }
+    return success_response(data={
+        "count": len(recipients),
+        "telegram_linked_count": len(linked),
+        "recipients": [
+            {"id": str(e.id), "full_name": e.full_name, "job_title": e.job_title, "is_telegram_linked": e.id in linked}
+            for e in recipients
+        ],
+    })
+
+
+@router.get("/broadcast/{group_id}/acknowledgements")
+def announcement_acknowledgements(
+    group_id: uuid.UUID,
+    current_user: User = Depends(require_role(_BROADCAST_ROLES)),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Who has read / acknowledged an announcement (in-app read or Telegram ✅ button)."""
+    from app.models.notification import Notification
+
+    rows = (
+        db.query(Notification)
+        .filter(
+            Notification.company_id == active_cid,
+            Notification.related_record_type == "announcement",
+            Notification.related_record_id == group_id,
+        )
+        .all()
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="التعميم غير موجود")
+    users = {u.id: u for u in db.query(User).filter(User.id.in_([n.recipient_user_id for n in rows])).all()}
+
+    def _name(uid):
+        u = users.get(uid)
+        return (u.employee.full_name if u and u.employee else (u.username if u else None))
+
+    items = [{"user_id": str(n.recipient_user_id), "full_name": _name(n.recipient_user_id),
+              "acknowledged_at": n.read_at} for n in rows]
+    return success_response(data={
+        "total": len(items),
+        "acknowledged": sum(1 for i in items if i["acknowledged_at"]),
+        "items": sorted(items, key=lambda i: (i["acknowledged_at"] is None, i["full_name"] or "")),
+    })
+
+
 @router.post("/broadcast")
 def broadcast_tasks(
     payload: TaskBroadcastCreate,
-    current_user: User = Depends(require_role(["Super Admin", "Company Admin", "IT Manager", "IT Technician"])),
+    current_user: User = Depends(require_role(_BROADCAST_ROLES)),
     active_cid: uuid.UUID = Depends(get_user_company_id),
     db: Session = Depends(get_db),
 ):
@@ -1825,20 +1906,37 @@ def broadcast_tasks(
     - Announcement: Broadcasts a bulletin without creating task records.
     """
     target_cid = resolve_company_scope(current_user, active_cid, payload.company_id)
-    if not payload.recipient_ids:
-        raise HTTPException(status_code=400, detail="يرجى تحديد مستلم واحد على الأقل للبث")
+    recipients = resolve_broadcast_recipients(
+        db, target_cid, payload.target_type,
+        recipient_ids=payload.recipient_ids, department_id=payload.department_id, branch_id=payload.branch_id,
+    )
+    if not recipients:
+        raise HTTPException(status_code=400, detail="لا يوجد موظفون نشطون ضمن الوجهة المحددة")
 
-    # Deduplicate recipient_ids preserving order
-    unique_recipients = list(dict.fromkeys(payload.recipient_ids))
+    unique_recipients = [e.id for e in recipients]
     target_duration = payload.target_duration_minutes or DEFAULT_TARGET_DURATIONS.get(payload.priority, 4320)
     deadline_at = payload.deadline_at or resolve_task_deadline(payload.priority, payload.deadline_type, target_duration, payload.deadline_at)
     broadcast_group_id = uuid.uuid4()
 
     if payload.broadcast_mode == "announcement":
+        from app.services.telegram_service import get_telegram_config, send_telegram_direct_message
+
+        bot_token = get_telegram_config(db, target_cid)[1] if payload.notify_telegram else None
+        links = {}
+        if bot_token:
+            links = {
+                lk.employee_id: lk
+                for lk in db.query(TelegramUserLink).filter(
+                    TelegramUserLink.company_id == target_cid,
+                    TelegramUserLink.employee_id.in_(unique_recipients),
+                    TelegramUserLink.is_verified == True,  # noqa: E712
+                ).all()
+            }
+        ack_markup = {"inline_keyboard": [[{"text": "✅ تم الاطلاع والعلم", "callback_data": f"ann:ack:{broadcast_group_id}"}]]}
         notified_count = 0
-        for emp_id in unique_recipients:
-            emp = db.query(Employee).filter(Employee.id == emp_id, Employee.company_id == target_cid).first()
-            if emp and emp.user:
+        telegram_sent = 0
+        for emp in recipients:
+            if emp.user:
                 create_notification(
                     db=db,
                     recipient_user_id=emp.user.id,
@@ -1850,40 +1948,52 @@ def broadcast_tasks(
                     related_record_id=broadcast_group_id,
                 )
                 notified_count += 1
-            if payload.notify_telegram:
-                link = db.query(TelegramUserLink).filter(TelegramUserLink.employee_id == emp_id, TelegramUserLink.is_verified == True).first()
-                if link and link.telegram_chat_id:
-                    from app.services.telegram_service import get_telegram_config, send_telegram_direct_message
-                    _, bot_token, _ = get_telegram_config(db, target_cid)
-                    if bot_token:
-                        send_telegram_direct_message(
+            link = links.get(emp.id)
+            if bot_token and link and link.telegram_chat_id:
+                res = send_telegram_direct_message(
+                    bot_token=bot_token,
+                    chat_id=link.telegram_chat_id,
+                    text=f"📢 <b>تعميم إداري</b>\n\n<b>{payload.title}</b>\n\n{payload.description or ''}\n\n<i>المرسل: {current_user.username}</i>",
+                    reply_markup=ack_markup,
+                )
+                if res.get("success"):
+                    telegram_sent += 1
+                    if payload.attachments:
+                        from app.services.telegram_service import send_task_attachments_to_telegram
+                        send_task_attachments_to_telegram(
                             bot_token=bot_token,
                             chat_id=link.telegram_chat_id,
-                            text=f"📢 <b>تعميم إداري عاجل</b>\n\n<b>{payload.title}</b>\n\n{payload.description or ''}\n\n<i>المرسل: {current_user.username}</i>",
+                            company_id=target_cid,
+                            attachments=payload.attachments,
+                            task_title=payload.title,
                         )
         log_audit(
             db=db, action="BROADCAST_ANNOUNCEMENT", resource_type="Announcement",
             resource_id=str(broadcast_group_id), user_id=current_user.id, company_id=target_cid,
-            new_values={"title": payload.title, "recipients_count": len(unique_recipients)},
+            new_values={"title": payload.title, "recipients_count": len(unique_recipients), "target_type": payload.target_type},
         )
         return success_response(
-            data={"broadcast_group_id": str(broadcast_group_id), "notified_count": notified_count, "mode": "announcement"},
-            message=f"تم بث التعميم بنجاح إلى {len(unique_recipients)} موظف",
+            data={"broadcast_group_id": str(broadcast_group_id), "notified_count": notified_count,
+                  "telegram_sent": telegram_sent, "mode": "announcement"},
+            message=f"تم إرسال التعميم إلى {len(unique_recipients)} موظف",
         )
 
     elif payload.broadcast_mode == "shared":
-        accountable_emp_id = payload.accountable_id or unique_recipients[0]
+        accountable_emp_id = payload.accountable_id if payload.accountable_id in unique_recipients else unique_recipients[0]
         validate_assignee(db, target_cid, accountable_emp_id)
+        synced_uid, synced_eid = sync_task_assignee_fields(db, target_cid, employee_id=accountable_emp_id)
 
         shared_task = Task(
             company_id=target_cid,
             branch_id=payload.branch_id,
             title=payload.title.strip(),
             description=payload.description,
-            assigned_to_id=accountable_emp_id,
+            assigned_to_id=synced_eid,
+            assignee_id=synced_uid,
             assigned_by_id=current_user.id,
+            requester_id=current_user.id,
             priority=payload.priority,
-            status="To Do",
+            status="Assigned",
             start_date=date.today(),
             due_date=payload.due_date or deadline_at.date(),
             deadline_type=payload.deadline_type,
@@ -1893,26 +2003,24 @@ def broadcast_tasks(
             broadcast_mode="shared",
             broadcast_group_id=broadcast_group_id,
             is_accountable=True,
+            attachments=payload.attachments,
         )
         db.add(shared_task)
         db.flush()
 
-        for emp_id in unique_recipients:
-            role_type = "accountable" if emp_id == accountable_emp_id else "collaborator"
-            participant = TaskParticipant(
+        for emp in recipients:
+            role_type = "accountable" if emp.id == accountable_emp_id else "collaborator"
+            db.add(TaskParticipant(
                 task_id=shared_task.id,
-                employee_id=emp_id,
+                employee_id=emp.id,
                 role_type=role_type,
                 status="active",
-            )
-            db.add(participant)
-
-            emp = db.query(Employee).filter(Employee.id == emp_id).first()
-            if emp and emp.user:
+            ))
+            if emp.user:
                 create_notification(
                     db=db, recipient_user_id=emp.user.id, company_id=target_cid,
                     event_type="task_assigned",
-                    title=f"تم إشراكك في مهمة جماعية ({'المسؤول الأول' if role_type == 'accountable' else 'فريق العمل'})",
+                    title=f"إسناد قِسمي مشترك ({'المسؤول الأول' if role_type == 'accountable' else 'فريق العمل'})",
                     message=f"المهمة: {shared_task.title}",
                     related_record_type="task",
                     related_record_id=shared_task.id,
@@ -1922,39 +2030,85 @@ def broadcast_tasks(
         db.refresh(shared_task)
         if payload.notify_telegram:
             try:
-                enqueue_task_notification(db=db, task=shared_task, event_type="task.assigned")
+                from app.services.telegram_service import (
+                    dispatch_outbox_notifications,
+                    get_telegram_config,
+                    send_task_attachments_to_telegram,
+                    send_telegram_direct_message,
+                )
+                outbox_entry = enqueue_task_notification(db=db, task=shared_task, event_type="task.assigned")
                 db.commit()
+                if outbox_entry:
+                    dispatch_outbox_notifications(db=db, limit=5, outbox_id=outbox_entry.id)
+                # Also notify department collaborators with a one-tap Claim button + attachments
+                bot_token = get_telegram_config(db, target_cid)[1]
+                if bot_token:
+                    collab_ids = [e.id for e in recipients if e.id != accountable_emp_id]
+                    if collab_ids:
+                        collab_links = db.query(TelegramUserLink).filter(
+                            TelegramUserLink.company_id == target_cid,
+                            TelegramUserLink.employee_id.in_(collab_ids),
+                            TelegramUserLink.is_verified == True,  # noqa: E712
+                        ).all()
+                        claim_kb = {"inline_keyboard": [[
+                            {"text": "✋ استلام المهمة والبدء بها", "callback_data": f"act:claim:{shared_task.id}"},
+                            {"text": "📋 التفاصيل", "callback_data": f"act:info:{shared_task.id}"},
+                        ]]}
+                        for lk in collab_links:
+                            if lk.telegram_chat_id:
+                                send_telegram_direct_message(
+                                    bot_token=bot_token,
+                                    chat_id=lk.telegram_chat_id,
+                                    text=(
+                                        f"👥 <b>إسناد قِسمي مشترك جديد</b>\n\n"
+                                        f"📝 <b>{shared_task.title}</b>\n"
+                                        f"⚡ الأولوية: {shared_task.priority}\n"
+                                        f"{(shared_task.description[:180] + '...') if shared_task.description and len(shared_task.description) > 180 else (shared_task.description or '')}"
+                                    ),
+                                    reply_markup=claim_kb,
+                                )
+                                if payload.attachments:
+                                    send_task_attachments_to_telegram(
+                                        bot_token=bot_token,
+                                        chat_id=lk.telegram_chat_id,
+                                        company_id=target_cid,
+                                        attachments=payload.attachments,
+                                        task_title=shared_task.title,
+                                    )
             except Exception:
                 pass
 
         log_audit(
             db=db, action="CREATE_SHARED_TASK", resource_type="Task",
             resource_id=str(shared_task.id), user_id=current_user.id, company_id=target_cid,
-            new_values={"title": shared_task.title, "participants_count": len(unique_recipients)},
+            new_values={"title": shared_task.title, "participants_count": len(unique_recipients), "target_type": payload.target_type},
         )
         return success_response(
             data={"id": str(shared_task.id), "broadcast_group_id": str(broadcast_group_id), "mode": "shared", "participants_count": len(unique_recipients)},
-            message="تم إنشاء وتوزيع المهمة المشتركة بنجاح",
+            message="تم إنشاء وتوزيع الإسناد القِسمي المشترك بنجاح",
         )
 
     else:
         # Individual mode
         created_tasks = []
-        for emp_id in unique_recipients:
+        for emp in recipients:
             try:
-                validate_assignee(db, target_cid, emp_id)
+                validate_assignee(db, target_cid, emp.id)
             except Exception:
                 continue
+            synced_uid, synced_eid = sync_task_assignee_fields(db, target_cid, employee_id=emp.id)
 
             ind_task = Task(
                 company_id=target_cid,
                 branch_id=payload.branch_id,
                 title=payload.title.strip(),
                 description=payload.description,
-                assigned_to_id=emp_id,
+                assigned_to_id=synced_eid,
+                assignee_id=synced_uid,
                 assigned_by_id=current_user.id,
+                requester_id=current_user.id,
                 priority=payload.priority,
-                status="To Do",
+                status="Assigned",
                 start_date=date.today(),
                 due_date=payload.due_date or deadline_at.date(),
                 deadline_type=payload.deadline_type,
@@ -1964,17 +2118,17 @@ def broadcast_tasks(
                 broadcast_mode="individual",
                 broadcast_group_id=broadcast_group_id,
                 is_accountable=True,
+                attachments=payload.attachments,
             )
             db.add(ind_task)
             db.flush()
             created_tasks.append(ind_task)
 
-            emp = db.query(Employee).filter(Employee.id == emp_id).first()
-            if emp and emp.user:
+            if emp.user:
                 create_notification(
                     db=db, recipient_user_id=emp.user.id, company_id=target_cid,
                     event_type="task_assigned",
-                    title="تم إسناد مهمة جديدة إليك (إسناد فردي متعدد)",
+                    title="تكليف فردي مستقل جديد",
                     message=f"المهمة: {ind_task.title}",
                     related_record_type="task",
                     related_record_id=ind_task.id,
@@ -1986,14 +2140,20 @@ def broadcast_tasks(
                     pass
 
         db.commit()
+        if payload.notify_telegram and created_tasks:
+            try:
+                from app.services.telegram_service import dispatch_outbox_notifications
+                dispatch_outbox_notifications(db=db, limit=max(len(created_tasks), 20), company_id=target_cid)
+            except Exception:
+                pass
         log_audit(
             db=db, action="CREATE_BROADCAST_TASKS", resource_type="Task",
             resource_id=str(broadcast_group_id), user_id=current_user.id, company_id=target_cid,
-            new_values={"title": payload.title, "tasks_created": len(created_tasks)},
+            new_values={"title": payload.title, "tasks_created": len(created_tasks), "target_type": payload.target_type},
         )
         return success_response(
             data={"broadcast_group_id": str(broadcast_group_id), "tasks_created": len(created_tasks), "mode": "individual"},
-            message=f"تم إنشاء وتوزيع {len(created_tasks)} مهمة فردية بنجاح",
+            message=f"تم إنشاء وتوزيع {len(created_tasks)} تكليف فردي مستقل بنجاح",
         )
 
 

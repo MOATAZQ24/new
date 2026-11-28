@@ -50,6 +50,7 @@ def _migrate_columns():
             ("company_memberships", "status", "VARCHAR(50) DEFAULT 'Active'", "VARCHAR(50) DEFAULT 'Active'"),
             ("company_memberships", "assigned_by", "CHAR(32)", "UUID"),
             ("company_memberships", "assigned_at", "DATETIME", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+            ("company_memberships", "module_permissions", "TEXT", "JSONB"),
             ("digital_assets", "recovery_email", "VARCHAR(255)", "VARCHAR(255)"),
             ("digital_assets", "two_factor_method", "VARCHAR(100) DEFAULT 'Authenticator App (TOTP)'", "VARCHAR(100) DEFAULT 'Authenticator App (TOTP)'"),
             ("digital_assets", "two_factor_phone", "VARCHAR(50)", "VARCHAR(50)"),
