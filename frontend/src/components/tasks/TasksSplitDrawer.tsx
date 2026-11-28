@@ -11,6 +11,7 @@
 import React, { useState, useEffect } from "react";
 import { TaskChecklistPanel } from "@/components/work-management/TaskChecklistPanel";
 import VoiceTaskPlayer from "@/components/tasks/VoiceTaskPlayer";
+import { TaskLifecyclePanel, type PendingChangeRequest } from "@/components/tasks/TaskLifecyclePanel";
 import {
   X,
   Maximize2,
@@ -79,6 +80,7 @@ export interface SplitDrawerTask {
   comments?: SplitDrawerComment[];
   attachments?: SplitDrawerAttachment[] | string[] | null;
   attachments_count?: number;
+  pending_change_request?: PendingChangeRequest | null;
   activities?: {
     id: string;
     action: string;
@@ -98,6 +100,8 @@ interface TasksSplitDrawerProps {
   onCopyLink?: (taskId: string) => void;
   onAttachFile?: (taskId: string, file: File, advanceToNextStage?: boolean) => Promise<void> | void;
   uploadingAttachment?: boolean;
+  canManage?: boolean;
+  onRefresh?: () => void;
   className?: string;
 }
 
@@ -124,6 +128,8 @@ export function TasksSplitDrawer({
   onCopyLink,
   onAttachFile,
   uploadingAttachment = false,
+  canManage = false,
+  onRefresh,
   className = "",
 }: TasksSplitDrawerProps) {
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
@@ -204,6 +210,9 @@ export function TasksSplitDrawer({
     "In Progress": { label: "قيد التنفيذ", dot: "bg-blue-600" },
     "Submitted for Review": { label: "قيد المراجعة", dot: "bg-indigo-500" },
     Blocked: { label: "معلّق لوجود عائق", dot: "bg-rose-500" },
+    Rejected: { label: "مرفوضة / اعتراض", dot: "bg-rose-600" },
+    Cancelled: { label: "ملغاة", dot: "bg-slate-400" },
+    Archived: { label: "مؤرشفة", dot: "bg-slate-500" },
     Completed: { label: "مكتملة", dot: "bg-sky-500" },
     "Approved / Completed": { label: "معتمدة ومكتملة", dot: "bg-sky-500" },
     Done: { label: "مكتملة", dot: "bg-sky-500" },
@@ -524,6 +533,15 @@ export function TasksSplitDrawer({
             </span>
           </div>
         </div>
+
+        {/* 4.5 Task Lifecycle Governance Panel (Change Requests, Objections, Structured Rework, Archival) */}
+        <TaskLifecyclePanel
+          taskId={task.id}
+          status={task.status}
+          canManage={Boolean(canManage)}
+          pendingChangeRequest={task.pending_change_request}
+          onRefresh={() => onRefresh?.()}
+        />
 
         {/* 5. Real Voice Note & Attachments Section */}
         <div className="space-y-2.5">

@@ -66,6 +66,7 @@ import { TaskWorkloadView } from "@/components/work-management/TaskWorkloadView"
 import { workApi } from "@/lib/workApi";
 import RelativeScheduler from "@/components/tasks/RelativeScheduler";
 import { BroadcastAssignmentForm } from "@/components/tasks/BroadcastAssignmentForm";
+import type { PendingChangeRequest } from "@/components/tasks/TaskLifecyclePanel";
 import { MobileToolbar } from "@/components/mobile/MobileToolbar";
 import { MobileFilterSheet } from "@/components/mobile/MobileFilterSheet";
 import { MobileTaskCard } from "@/components/mobile/MobileTaskCard";
@@ -139,6 +140,10 @@ interface CommentItem {
 interface TaskDetail extends TaskItem {
   team_name?: string;
   resolution_due_at?: string;
+  requires_review?: boolean;
+  rework_reason_code?: string | null;
+  pending_change_request?: PendingChangeRequest | null;
+  archived_at?: string | null;
   attachments?: { name?: string; url?: string; size?: string | number }[] | string[] | null;
   comments: CommentItem[];
   telegram_info?: {
@@ -1556,6 +1561,26 @@ export default function TasksPage() {
                     comments_count: selectedTask.comments?.length || 0,
                     comments: selectedTask.comments,
                     attachments: selectedTask.attachments,
+                    pending_change_request: selectedTask.pending_change_request,
+                  }}
+                  canManage={Boolean(
+                    user?.is_superadmin ||
+                      (user?.roles || []).some((r) =>
+                        [
+                          "Super Admin",
+                          "Group Admin",
+                          "Company Admin",
+                          "IT Manager",
+                          "Department Manager",
+                          "Manager",
+                        ].includes(r)
+                      ) ||
+                      (selectedTask.assigned_by_id && selectedTask.assigned_by_id === user?.id) ||
+                      (selectedTask.reviewer_id && selectedTask.reviewer_id === user?.id)
+                  )}
+                  onRefresh={() => {
+                    void refreshSelectedTask(selectedTask.id);
+                    void loadTasks(true);
                   }}
                   onClose={() => {
                     setSelectedTask(null);

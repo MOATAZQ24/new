@@ -78,6 +78,20 @@ export interface TicketWorkspaceDetail {
   priority: string;
   status: string;
   category: string;
+  ticket_type?: string;
+  source_channel?: string;
+  related_service?: string | null;
+  requester_verified?: boolean;
+  is_emergency?: boolean;
+  emergency_justification?: string | null;
+  pre_ticket_actions?: string | null;
+  is_security_restricted?: boolean;
+  intake_disposition?: string | null;
+  disposition_reason?: string | null;
+  intake_exit_criteria?: {
+    ready_for_classification: boolean;
+    identity_verified_if_sensitive: boolean;
+  };
   catalog_item_name?: string;
   sla_target_at?: string;
   sla_paused_at?: string;
@@ -123,6 +137,50 @@ export default function TicketWorkspace({
   const [isInternalNote, setIsInternalNote] = useState(false);
   const [submittingComment, setSubmittingComment] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [verifyingIdentity, setVerifyingIdentity] = useState(false);
+  const [dispositionOpen, setDispositionOpen] = useState(false);
+  const [dispKind, setDispKind] = useState<"Incomplete" | "Duplicate" | "NonIT">("Incomplete");
+  const [dispReason, setDispReason] = useState("");
+  const [savingDisp, setSavingDisp] = useState(false);
+
+  const isSensitiveTicket =
+    ticket.ticket_type === "AccessRequest" || ticket.ticket_type === "SecurityIncident";
+
+  const handleVerifyRequester = async () => {
+    setVerifyingIdentity(true);
+    try {
+      await api.post(`/tickets/${ticket.id}/verify-requester`);
+      toast.success("تم توثيق التحقق من هوية مقدم الطلب (IT-SD-POL-001)");
+      onRefresh();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "تعذر توثيق التحقق من الهوية");
+    } finally {
+      setVerifyingIdentity(false);
+    }
+  };
+
+  const handleApplyDisposition = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dispReason.trim()) {
+      toast.error("يجب إدخال السبب وفق سياسة IT-SD-POL-001");
+      return;
+    }
+    setSavingDisp(true);
+    try {
+      await api.post(`/tickets/${ticket.id}/disposition`, {
+        disposition: dispKind,
+        reason: dispReason.trim(),
+      });
+      toast.success("تم توثيق إجراء الاستقبال وحفظ السجل بنجاح");
+      setDispReason("");
+      setDispositionOpen(false);
+      onRefresh();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "تعذر تنفيذ الإجراء");
+    } finally {
+      setSavingDisp(false);
+    }
+  };
 
   const handleStatusChange = async (newStatus: string) => {
     try {
@@ -219,6 +277,103 @@ export default function TicketWorkspace({
           </select>
         </div>
       </div>
+
+      {/* Policy IT-SD-POL-001 Intake Metadata, Identity Verification & Disposition Bar */}
+      <div className="px-4 py-2.5 bg-muted/30 border-b border-border/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="px-2 py-0.5 rounded-md bg-background border border-border font-bold">
+            النوع: {ticket.ticket_type || "Incident"}
+          </span>
+          <span className="px-2 py-0.5 rounded-md bg-background border border-border font-semibold">
+            القناة: {ticket.source_channel || "Portal"}
+          </span>
+          {ticket.related_service && (
+            <span className="px-2 py-0.5 rounded-md bg-background border border-border font-semibold">
+              الخدمة: {ticket.related_service}
+            </span>
+          )}
+          {ticket.is_security_restricted && (
+            <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 border border-rose-200 font-bold">
+              🔒 بلاغ أمني مقيد (قسم 8.2)
+            </span>
+          )}
+          {ticket.is_emergency && (
+            <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 border border-amber-200 font-bold">
+              ⚡ تدخل طارئ مسبق (قسم 8.1)
+            </span>
+          )}
+          {ticket.intake_exit_criteria && (
+            <span
+              className={`px-2 py-0.5 rounded-md font-bold border ${
+                ticket.intake_exit_criteria.ready_for_classification
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : "bg-amber-50 text-amber-800 border-amber-200"
+              }`}
+            >
+              {ticket.intake_exit_criteria.ready_for_classification
+                ? "✓ معايير التسجيل مكتملة (Exit Criteria)"
+                : "⏳ بانتظار استيفاء معايير التسجيل"}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {isSensitiveTicket && !ticket.requester_verified && (
+            <button
+              type="button"
+              disabled={verifyingIdentity}
+              onClick={() => void handleVerifyRequester()}
+              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold transition cursor-pointer disabled:opacity-50"
+            >
+              {verifyingIdentity ? "جاري التوثيق..." : "✓ توثيق التحقق من الهوية (قسم 5.4)"}
+            </button>
+          )}
+          {ticket.requester_verified && (
+            <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
+              ✓ هوية مقدم الطلب موثقة
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => setDispositionOpen((v) => !v)}
+            className="px-2.5 py-1 rounded-lg border border-border bg-background hover:bg-muted font-bold text-foreground transition cursor-pointer"
+          >
+            إجراءات الاستقبال (مكرر / غير تقني / استكمال)
+          </button>
+        </div>
+      </div>
+
+      {dispositionOpen && (
+        <form
+          onSubmit={handleApplyDisposition}
+          className="px-4 py-3 bg-amber-50/60 dark:bg-amber-950/20 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center gap-2 text-xs"
+        >
+          <select
+            value={dispKind}
+            onChange={(e) => setDispKind(e.target.value as "Incomplete" | "Duplicate" | "NonIT")}
+            className="px-2.5 py-1.5 rounded-lg border border-border bg-background font-bold"
+          >
+            <option value="Incomplete">طلب استكمال معلومات (قسم 5.5)</option>
+            <option value="Duplicate">توثيق كتذكرة مكررة (قسم 5.6)</option>
+            <option value="NonIT">طلب غير تقني / إحالة (قسم 8.3)</option>
+          </select>
+          <input
+            type="text"
+            required
+            value={dispReason}
+            onChange={(e) => setDispReason(e.target.value)}
+            placeholder="اذكر السبب أو المعلومات الناقصة (إلزامي وفق IT-SD-POL-001)..."
+            className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border border-border bg-background outline-none"
+          />
+          <button
+            type="submit"
+            disabled={savingDisp}
+            className="px-3.5 py-1.5 rounded-lg bg-[#123D32] hover:bg-[#187A5A] text-white font-bold cursor-pointer disabled:opacity-50"
+          >
+            {savingDisp ? "جاري الحفظ..." : "حفظ وتوثيق"}
+          </button>
+        </form>
+      )}
 
       {/* Workspace Split Layout: Main Content (Tabs) + Meta Sidebar */}
       <div className="grid grid-cols-1 lg:grid-cols-3 flex-1 overflow-hidden">

@@ -213,6 +213,17 @@ def _validate_and_apply_ticket_transition(
     if old_status == target_status:
         return ticket
 
+    # Policy IT-SD-POL-001 (Section 5.4): Sensitive Access/Security requests cannot be executed/resolved until requester identity is verified
+    if (
+        ticket.ticket_type in ("AccessRequest", "SecurityIncident")
+        and not getattr(ticket, "requester_verified", False)
+        and target_status in ("In Progress", "Resolved", "Closed")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="لا يجوز تنفيذ أو إغلاق طلب صلاحيات أو بلاغ أمني قبل توثيق التحقق من هوية مقدم الطلب (IT-SD-POL-001 قسم 5.4).",
+        )
+
     edge = (
         db.query(WorkflowTransition)
         .filter(
@@ -435,6 +446,15 @@ def list_tickets(
 
     ctx = resolve_scope_context(db, current_user, target_cid)
     query = apply_scope_filter(db.query(HelpDeskTicket), HelpDeskTicket, ctx)
+    # Policy IT-SD-POL-001 (Section 8.2): Restrict SecurityIncident visibility to Security/IT Managers, Admins, requester, or assigned tech
+    is_sec_privileged = current_user.is_superadmin or any(
+        r in ("Super Admin", "Company Admin", "IT Manager") for r in ctx.effective_roles
+    )
+    if not is_sec_privileged:
+        sec_conds = [HelpDeskTicket.is_security_restricted == False, HelpDeskTicket.assigned_technician_id == current_user.id]  # noqa: E712
+        if ctx.employee_id:
+            sec_conds.append(HelpDeskTicket.requester_id == ctx.employee_id)
+        query = query.filter(or_(*sec_conds))
     page_val = page if isinstance(page, int) else 1
     per_page_val = per_page if isinstance(per_page, int) else 20
 
@@ -559,6 +579,13 @@ def list_tickets(
             "priority": t.priority,
             "status": t.status,
             "category": t.category,
+            "ticket_type": t.ticket_type or "Incident",
+            "source_channel": getattr(t, "source_channel", "Portal") or "Portal",
+            "related_service": getattr(t, "related_service", None),
+            "requester_verified": bool(getattr(t, "requester_verified", False)),
+            "is_emergency": bool(getattr(t, "is_emergency", False)),
+            "is_security_restricted": bool(getattr(t, "is_security_restricted", False)),
+            "intake_disposition": getattr(t, "intake_disposition", None),
             "sla_policy_id": str(t.sla_policy_id) if t.sla_policy_id else None,
             "first_response_due_at": t.first_response_due_at.isoformat() if t.first_response_due_at else None,
             "resolution_due_at": t.resolution_due_at.isoformat() if t.resolution_due_at else None,
@@ -580,6 +607,161 @@ def list_tickets(
     return success_response(data=data, pagination=pagination)
 
 
+POLICY_REQUEST_TYPES = {
+    "Incident",
+    "ServiceRequest",
+    "AccessRequest",
+    "AssetRequest",
+    "SoftwareRequest",
+    "TechnicalInquiry",
+    "ChangeRequest",
+    "SecurityIncident",
+    "InfrastructureRequest",
+}
+POLICY_SOURCE_CHANNELS = {
+    "Portal",
+    "Email",
+    "Phone",
+    "WalkIn",
+    "Telegram",
+    "Monitoring",
+    "ManagementAssignment",
+    "Other",
+}
+
+
+class TicketDispositionRequest(__import__("pydantic").BaseModel):
+    disposition: str  # Duplicate | NonIT | Incomplete
+    reason: str
+    original_ticket_id: Optional[uuid.UUID] = None
+
+
+@router.get("/check-duplicates")
+def check_duplicate_tickets(
+    q: Optional[str] = Query(None, max_length=200),
+    requester_id: Optional[uuid.UUID] = None,
+    company_id: Optional[uuid.UUID] = None,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Policy IT-SD-POL-001 (Section 5.6): Check for existing open tickets before creating a duplicate."""
+    target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    query = db.query(HelpDeskTicket).filter(
+        HelpDeskTicket.company_id == target_cid,
+        HelpDeskTicket.status.notin_(["Closed", "Cancelled"]),
+    )
+    if requester_id:
+        query = query.filter(HelpDeskTicket.requester_id == requester_id)
+    elif q and q.strip():
+        terms = [w for w in q.strip().split() if len(w) >= 3][:4]
+        if terms:
+            query = query.filter(or_(*[HelpDeskTicket.issue_title.ilike(f"%{w}%") for w in terms]))
+        else:
+            return success_response(data=[])
+    else:
+        return success_response(data=[])
+
+    matches = query.order_by(HelpDeskTicket.created_at.desc()).limit(5).all()
+    return success_response(
+        data=[
+            {
+                "id": str(m.id),
+                "ticket_number": m.ticket_number,
+                "issue_title": m.issue_title,
+                "status": m.status,
+                "priority": m.priority,
+                "created_at": m.created_at,
+            }
+            for m in matches
+        ]
+    )
+
+
+@router.delete("/{ticket_id}")
+def forbid_ticket_deletion(
+    ticket_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+):
+    """Policy IT-SD-POL-001 (Section 3): Hard deletion of tickets is strictly prohibited to preserve audit history."""
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "لا يجوز حذف التذاكر وفق سياسة استقبال وتسجيل الطلبات (IT-SD-POL-001). "
+            "يرجى توثيق الإلغاء أو التكرار أو عدم الاختصاص مع بيان السبب للحفاظ على سجل التدقيق."
+        ),
+    )
+
+
+@router.post("/{ticket_id}/disposition")
+def apply_ticket_intake_disposition(
+    ticket_id: uuid.UUID,
+    payload: TicketDispositionRequest,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Policy IT-SD-POL-001 (Sections 5.5, 5.6, 8.3): Document Duplicate, Non-IT, or Incomplete requests without deleting."""
+    ticket = db.query(HelpDeskTicket).filter(HelpDeskTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="التذكرة غير موجودة")
+    if not current_user.is_superadmin and ticket.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
+
+    disp = (payload.disposition or "").strip()
+    reason = (payload.reason or "").strip()
+    if disp not in ("Duplicate", "NonIT", "Incomplete"):
+        raise HTTPException(status_code=400, detail="نوع الإجراء غير صالح (Duplicate, NonIT, Incomplete)")
+    if not reason:
+        raise HTTPException(status_code=400, detail="يجب توثيق سبب الإجراء وفق سياسة IT-SD-POL-001")
+
+    old_status = ticket.status
+    ticket.intake_disposition = disp
+    ticket.disposition_reason = reason
+
+    if disp == "Duplicate":
+        if payload.original_ticket_id:
+            validate_company_fk(db, HelpDeskTicket, payload.original_ticket_id, ticket.company_id, "التذكرة الأصلية")
+            ticket.previous_ticket_id = payload.original_ticket_id
+            ticket.merged_into_ticket_id = payload.original_ticket_id
+        ticket.status = "Cancelled"
+    elif disp == "NonIT":
+        ticket.status = "Cancelled"
+    elif disp == "Incomplete":
+        ticket.status = "Waiting for User"
+
+    db.add(
+        TicketEvent(
+            ticket_id=ticket.id,
+            company_id=ticket.company_id,
+            actor_id=current_user.id,
+            kind="status_change",
+            payload={
+                "from": old_status,
+                "to": ticket.status,
+                "disposition": disp,
+                "reason": reason,
+                "original_ticket_id": str(payload.original_ticket_id) if payload.original_ticket_id else None,
+            },
+            visibility="public",
+        )
+    )
+    db.commit()
+    log_audit(
+        db=db,
+        action=f"TICKET_DISPOSITION_{disp.upper()}",
+        resource_type="HelpDeskTicket",
+        resource_id=str(ticket.id),
+        user_id=current_user.id,
+        company_id=ticket.company_id,
+        new_values={"disposition": disp, "reason": reason, "status": ticket.status},
+    )
+    return success_response(
+        data={"id": str(ticket.id), "status": ticket.status, "intake_disposition": disp},
+        message="تم توثيق حالة الطلب بنجاح وفق سياسة IT-SD-POL-001",
+    )
+
+
 @router.post("")
 def create_ticket(
     payload: TicketCreate,
@@ -599,6 +781,8 @@ def create_ticket(
     validate_company_fk(db, Branch, payload.branch_id, target_cid, "الفرع")
     validate_company_fk(db, Employee, payload.requester_id, target_cid, "مقدم الطلب")
     validate_company_fk(db, TechnicalAsset, payload.related_asset_id, target_cid, "الأصل المرتبط")
+    if payload.previous_ticket_id:
+        validate_company_fk(db, HelpDeskTicket, payload.previous_ticket_id, target_cid, "التذكرة السابقة المرتبطة")
     if payload.team_id:
         validate_company_fk(db, Team, payload.team_id, target_cid, "الفريق")
     if payload.category_id:
@@ -608,11 +792,29 @@ def create_ticket(
 
     t_number = generate_ticket_number(target_cid, db)
 
-    # Resolve requester
+    # Resolve requester + auto-populate branch & department (Policy IT-SD-POL-001 Section 6)
     requester_id = payload.requester_id or current_user.employee_id
+    requester_emp = db.query(Employee).filter(Employee.id == requester_id).first() if requester_id else None
+    resolved_branch_id = payload.branch_id or (requester_emp.branch_id if requester_emp else None)
+    resolved_dept_id = payload.department_id or (requester_emp.department_id if requester_emp else None)
+
+    req_type = (payload.ticket_type or "Incident").strip()
+    if req_type not in POLICY_REQUEST_TYPES:
+        req_type = "Incident"
+    src_channel = (payload.source_channel or "Portal").strip()
+    if src_channel not in POLICY_SOURCE_CHANNELS:
+        src_channel = "Portal"
+
+    # Section 8.2: Security Incidents auto-restrict visibility & elevate priority
+    is_sec_incident = req_type == "SecurityIncident"
+    effective_priority = payload.priority
+    if is_sec_incident and effective_priority not in ("Critical", "Urgent"):
+        effective_priority = "Critical"
+    elif payload.is_emergency and effective_priority not in ("Critical", "Urgent"):
+        effective_priority = "Urgent"
 
     # Calculate legacy SLA target fallback
-    sla_mins = TICKET_SLA_MINUTES.get(payload.priority, 4320)
+    sla_mins = TICKET_SLA_MINUTES.get(effective_priority, 4320)
     sla_target = datetime.utcnow() + timedelta(minutes=sla_mins)
 
     initial_status = "Open"
@@ -639,7 +841,8 @@ def create_ticket(
 
     ticket = HelpDeskTicket(
         company_id=target_cid,
-        branch_id=payload.branch_id,
+        branch_id=resolved_branch_id,
+        department_id=resolved_dept_id,
         team_id=payload.team_id,
         category_id=payload.category_id,
         sla_policy_id=payload.sla_policy_id,
@@ -648,11 +851,20 @@ def create_ticket(
         issue_description=payload.issue_description.strip(),
         requester_id=requester_id,
         assigned_technician_id=None,
-        priority=payload.priority,
+        priority=effective_priority,
         status=initial_status,
         category=resolved_category,
-        ticket_type=payload.ticket_type or "Incident",
+        ticket_type=req_type,
         tier=payload.tier or "L1",
+        source_channel=src_channel,
+        related_service=payload.related_service.strip() if payload.related_service else None,
+        previous_ticket_id=payload.previous_ticket_id,
+        requester_verified=bool(payload.requester_verified),
+        is_emergency=bool(payload.is_emergency),
+        emergency_justification=payload.emergency_justification.strip() if payload.emergency_justification else None,
+        pre_ticket_actions=payload.pre_ticket_actions.strip() if payload.pre_ticket_actions else None,
+        is_security_restricted=is_sec_incident,
+        intake_disposition="Normal",
         sla_target_at=sla_target,
         sla_status="Within_SLA",
         sla_state="ok",
@@ -679,10 +891,89 @@ def create_ticket(
             company_id=target_cid,
             actor_id=current_user.id,
             kind="status_change",
-            payload={"from": None, "to": ticket.status, "created": True},
+            payload={
+                "from": None,
+                "to": ticket.status,
+                "created": True,
+                "source_channel": src_channel,
+                "ticket_type": req_type,
+                "is_emergency": bool(payload.is_emergency),
+                "is_security_restricted": is_sec_incident,
+            },
             visibility="public",
         )
     )
+
+    # Policy IT-SD-POL-001 (Section 3 & Stage 5): Notify requester with official Ticket ID (in-app + Telegram)
+    if requester_emp and requester_emp.user:
+        try:
+            create_notification(
+                db=db,
+                recipient_user_id=requester_emp.user.id,
+                company_id=target_cid,
+                event_type="ticket_registered",
+                title=f"تم تسجيل طلبك رسمياً برقم التذكرة {ticket.ticket_number}",
+                message=f"العنوان: {ticket.issue_title} | النوع: {req_type} | القناة: {src_channel}",
+                related_record_type="ticket",
+                related_record_id=ticket.id,
+            )
+        except Exception:
+            pass
+    if requester_emp:
+        try:
+            from app.models.telegram import TelegramUserLink
+            from app.services.telegram_service import get_telegram_config, send_telegram_direct_message
+
+            tlink = db.query(TelegramUserLink).filter(
+                TelegramUserLink.employee_id == requester_emp.id,
+                TelegramUserLink.company_id == target_cid,
+                TelegramUserLink.is_verified == True,  # noqa: E712
+            ).first()
+            if tlink and tlink.telegram_chat_id and getattr(tlink, "notifications_enabled", True):
+                is_cfg, bot_token, _ = get_telegram_config(db, target_cid)
+                if is_cfg and bot_token:
+                    send_telegram_direct_message(
+                        bot_token=bot_token,
+                        chat_id=tlink.telegram_chat_id,
+                        text=(
+                            f"🎫 <b>تم تسجيل طلبك رسمياً في مكتب المساعدة</b>\n\n"
+                            f"🔢 <b>رقم التذكرة:</b> <code>{ticket.ticket_number}</code>\n"
+                            f"📝 <b>العنوان:</b> {ticket.issue_title}\n"
+                            f"🏷️ <b>النوع:</b> {req_type} | 📡 <b>القناة:</b> {src_channel}\n"
+                            f"⚡ <b>الأولوية:</b> {ticket.priority}\n\n"
+                            f"<i>وفق سياسة استقبال الطلبات IT-SD-POL-001</i>"
+                        ),
+                    )
+        except Exception:
+            pass
+
+    # Policy IT-SD-POL-001 (Section 8.2): Alert IT Managers & Admins immediately on Security Incidents
+    if is_sec_incident:
+        try:
+            from app.models.user import CompanyMembership, Role
+            sec_managers = (
+                db.query(CompanyMembership.user_id)
+                .join(Role, Role.id == CompanyMembership.role_id)
+                .filter(
+                    CompanyMembership.company_id == target_cid,
+                    CompanyMembership.status == "Active",
+                    Role.name.in_(["Company Admin", "IT Manager"]),
+                )
+                .all()
+            )
+            for (mgr_uid,) in sec_managers:
+                create_notification(
+                    db=db,
+                    recipient_user_id=mgr_uid,
+                    company_id=target_cid,
+                    event_type="security_incident_alert",
+                    title=f"🚨 بلاغ أمني عاجل: {ticket.ticket_number}",
+                    message=f"{ticket.issue_title} — تم تقييد الاطلاع ورفع الأولوية إلى حرج (IT-SD-POL-001 قسم 8.2)",
+                    related_record_type="ticket",
+                    related_record_id=ticket.id,
+                )
+        except Exception:
+            pass
 
     if catalog_item and catalog_item.requires_approval:
         approval_record = TicketApproval(
@@ -1673,6 +1964,17 @@ def get_ticket(
 
     user_roles = list(ctx.effective_roles)
     is_staff = any(r in ["Super Admin", "Company Admin", "IT Manager", "IT Technician"] for r in user_roles) or current_user.is_superadmin
+    is_sec_privileged = current_user.is_superadmin or any(
+        r in ["Super Admin", "Company Admin", "IT Manager"] for r in user_roles
+    )
+    if getattr(ticket, "is_security_restricted", False) and not is_sec_privileged:
+        is_req = bool(ctx.employee_id and ticket.requester_id == ctx.employee_id)
+        is_tech = ticket.assigned_technician_id == current_user.id
+        if not is_req and not is_tech:
+            raise HTTPException(
+                status_code=403,
+                detail="بلاغ أمني مقيد الصلاحية وفق سياسة IT-SD-POL-001 (قسم 8.2).",
+            )
 
     # Fetch comments: Filter out internal notes for non-staff employees!
     comment_query = db.query(TicketComment).filter(TicketComment.ticket_id == ticket.id)
@@ -1807,6 +2109,42 @@ def get_ticket(
         "priority": ticket.priority,
         "status": ticket.status,
         "category": ticket.category,
+        "ticket_type": ticket.ticket_type or "Incident",
+        "source_channel": getattr(ticket, "source_channel", "Portal") or "Portal",
+        "department_id": str(ticket.department_id) if getattr(ticket, "department_id", None) else None,
+        "related_service": getattr(ticket, "related_service", None),
+        "previous_ticket_id": str(ticket.previous_ticket_id) if getattr(ticket, "previous_ticket_id", None) else None,
+        "requester_verified": bool(getattr(ticket, "requester_verified", False)),
+        "is_emergency": bool(getattr(ticket, "is_emergency", False)),
+        "emergency_justification": getattr(ticket, "emergency_justification", None),
+        "pre_ticket_actions": getattr(ticket, "pre_ticket_actions", None),
+        "is_security_restricted": bool(getattr(ticket, "is_security_restricted", False)),
+        "intake_disposition": getattr(ticket, "intake_disposition", None),
+        "disposition_reason": getattr(ticket, "disposition_reason", None),
+        "intake_exit_criteria": {
+            "has_ticket_id": bool(ticket.ticket_number),
+            "has_requester": bool(ticket.requester_id),
+            "has_subject_and_description": bool(ticket.issue_title and ticket.issue_description),
+            "has_source_channel": bool(getattr(ticket, "source_channel", None)),
+            "has_request_type": bool(ticket.ticket_type),
+            "identity_verified_if_sensitive": (
+                bool(getattr(ticket, "requester_verified", False))
+                if ticket.ticket_type in ("AccessRequest", "SecurityIncident")
+                else True
+            ),
+            "ready_for_classification": bool(
+                ticket.ticket_number
+                and ticket.requester_id
+                and ticket.issue_title
+                and ticket.issue_description
+                and getattr(ticket, "source_channel", None)
+                and (
+                    bool(getattr(ticket, "requester_verified", False))
+                    if ticket.ticket_type in ("AccessRequest", "SecurityIncident")
+                    else True
+                )
+            ),
+        },
         "catalog_item_id": str(ticket.catalog_item_id) if ticket.catalog_item_id else None,
         "catalog_item_name": ticket.catalog_item.name_ar if ticket.catalog_item else None,
         "custom_fields_data": ticket.custom_fields_data,
@@ -1832,6 +2170,50 @@ def get_ticket(
         "updated_at": ticket.updated_at,
     }
     return success_response(data=data)
+
+
+@router.post("/{ticket_id}/verify-requester")
+def verify_ticket_requester(
+    ticket_id: uuid.UUID,
+    method: str = Query("Official Channel", max_length=120),
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Policy IT-SD-POL-001 (Section 5.4): Explicitly record requester identity verification for sensitive requests."""
+    ticket = db.query(HelpDeskTicket).filter(HelpDeskTicket.id == ticket_id).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="التذكرة غير موجودة")
+    if not current_user.is_superadmin and ticket.company_id != active_cid:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه التذكرة")
+    if not _is_ticket_staff(current_user, ticket.company_id, db):
+        raise HTTPException(status_code=403, detail="توثيق التحقق من الهوية مخصص لفريق Service Desk والإدارة")
+
+    ticket.requester_verified = True
+    db.add(
+        TicketEvent(
+            ticket_id=ticket.id,
+            company_id=ticket.company_id,
+            actor_id=current_user.id,
+            kind="system",
+            payload={"event": "requester_verified", "method": method, "verified_by": current_user.username},
+            visibility="internal",
+        )
+    )
+    db.commit()
+    log_audit(
+        db=db,
+        action="TICKET_REQUESTER_VERIFIED",
+        resource_type="HelpDeskTicket",
+        resource_id=str(ticket.id),
+        user_id=current_user.id,
+        company_id=ticket.company_id,
+        new_values={"requester_verified": True, "method": method},
+    )
+    return success_response(
+        data={"id": str(ticket.id), "requester_verified": True},
+        message="تم توثيق التحقق من هوية مقدم الطلب بنجاح (IT-SD-POL-001 قسم 5.4)",
+    )
 
 
 @router.post("/{ticket_id}/assign")

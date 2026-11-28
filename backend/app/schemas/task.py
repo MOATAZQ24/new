@@ -106,6 +106,7 @@ class TaskCreate(TaskBase):
     project_id: Optional[uuid.UUID] = None
     attachments: Optional[Any] = None
     notify_telegram: Optional[bool] = True
+    requires_review: Optional[bool] = True
     is_broadcast: Optional[bool] = False
     broadcast_mode: Optional[str] = None
     is_accountable: Optional[bool] = True
@@ -199,7 +200,38 @@ class TaskSubmitReviewRequest(BaseModel):
 
 class TaskReviewRequest(BaseModel):
     review_notes: Optional[str] = None
+    rework_reason_code: Optional[str] = None  # incomplete | incorrect_result | non_compliant | missing_evidence
     attachments: Optional[Any] = None
+
+
+class TaskChangeRequestCreate(BaseModel):
+    request_type: str = "deadline"  # deadline | scope | resources
+    reason: str
+    proposed_due_date: Optional[date] = None
+    proposed_notes: Optional[str] = None
+
+    @field_validator("proposed_due_date", mode="before")
+    @classmethod
+    def _norm_proposed_due(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
+
+
+class TaskChangeRequestDecision(BaseModel):
+    decision: str  # approve | reject
+    decision_notes: Optional[str] = None
+    require_reack: bool = True
+
+
+class TaskObjectionDecision(BaseModel):
+    decision: str  # confirm_assignment | modify | add_support | reassign | cancel
+    notes: Optional[str] = None
+    new_assigned_to_id: Optional[uuid.UUID] = None
+    new_due_date: Optional[date] = None
+
+    @field_validator("new_due_date", mode="before")
+    @classmethod
+    def _norm_new_due(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
 
 
 class TaskRouteAttachmentsRequest(BaseModel):

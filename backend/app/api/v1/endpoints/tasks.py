@@ -48,6 +48,9 @@ from app.schemas.task import (
     TaskBlockRequest,
     TaskSubmitReviewRequest,
     TaskReviewRequest,
+    TaskChangeRequestCreate,
+    TaskChangeRequestDecision,
+    TaskObjectionDecision,
     TaskBroadcastCreate,
     TaskParticipantResponse,
     TaskRouteAttachmentsRequest,
@@ -747,6 +750,7 @@ def create_task(
         is_broadcast=bool(payload.is_broadcast),
         broadcast_mode=payload.broadcast_mode,
         is_accountable=payload.is_accountable if payload.is_accountable is not None else True,
+        requires_review=payload.requires_review if payload.requires_review is not None else True,
         related_asset_id=payload.related_asset_id,
         related_ticket_id=payload.related_ticket_id,
         project_id=payload.project_id,
@@ -1190,7 +1194,11 @@ def get_task(
         "blocked_at": task.blocked_at,
         "unblocked_at": task.unblocked_at,
         "review_notes": task.review_notes,
+        "requires_review": bool(getattr(task, "requires_review", True)),
+        "rework_reason_code": getattr(task, "rework_reason_code", None),
         "rework_count": task.rework_count or 0,
+        "pending_change_request": getattr(task, "pending_change_request", None),
+        "archived_at": getattr(task, "archived_at", None),
         "related_asset_id": str(task.related_asset_id) if task.related_asset_id else None,
         "related_asset_name": task.related_asset.asset_name if task.related_asset else None,
         "related_ticket_id": str(task.related_ticket_id) if task.related_ticket_id else None,
@@ -1751,8 +1759,246 @@ def rework_task_endpoint(
     task_service.assert_task_access(task, current_user, active_cid, db)
     if payload.attachments:
         task.attachments = _merge_task_attachments(task.attachments, payload.attachments)
-    updated = task_service.rework_task(task=task, rework_notes=payload.review_notes or "", reviewer=current_user, db=db)
-    return success_response(data={"id": str(updated.id), "status": updated.status, "rework_count": updated.rework_count, "attachments": updated.attachments}, message="تم طلب تعديلات إضافية على المهمة")
+    rework_labels = {
+        "incomplete": "نواقص — طلب استكمال",
+        "incorrect_result": "نتيجة خاطئة — طلب تصحيح",
+        "non_compliant": "مخالفة معيار — طلب معالجة عدم الامتثال",
+        "missing_evidence": "أدلة ناقصة — طلب إرفاق الأدلة",
+    }
+    rc = (payload.rework_reason_code or "").strip() or None
+    if rc in rework_labels:
+        task.rework_reason_code = rc
+    composed_notes = (
+        f"[{rework_labels[rc]}] {payload.review_notes or ''}".strip()
+        if rc in rework_labels
+        else (payload.review_notes or "")
+    )
+    updated = task_service.rework_task(task=task, rework_notes=composed_notes, reviewer=current_user, db=db)
+    return success_response(
+        data={
+            "id": str(updated.id),
+            "status": updated.status,
+            "rework_count": updated.rework_count,
+            "rework_reason_code": updated.rework_reason_code,
+            "attachments": updated.attachments,
+        },
+        message="تم إعادة المهمة للموظف مع توضيح أسباب التعديل",
+    )
+
+
+@router.post("/{task_id}/change-request")
+def request_task_change(
+    task_id: uuid.UUID,
+    payload: TaskChangeRequestCreate,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes L->P, AD->AH/AI, AL->AM: Request deadline extension, scope modification, or additional resources."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+
+    if not (
+        task_service.is_task_assignee(task, current_user)
+        or task_service.is_task_participant(task, current_user)
+        or task_service.can_manage_task(current_user, task, db)
+    ):
+        raise HTTPException(status_code=403, detail="فقط المكلف أو المشارك أو المدير يمكنه تقديم طلب تعديل")
+
+    req_type = (payload.request_type or "deadline").strip()
+    if req_type not in ("deadline", "scope", "resources"):
+        raise HTTPException(status_code=400, detail="نوع طلب التعديل غير صالح (deadline, scope, resources)")
+    if not payload.reason or not payload.reason.strip():
+        raise HTTPException(status_code=400, detail="يجب ذكر سبب طلب التعديل")
+
+    now_iso = datetime.utcnow().isoformat()
+    change_obj = {
+        "request_type": req_type,
+        "reason": payload.reason.strip(),
+        "proposed_due_date": payload.proposed_due_date.isoformat() if payload.proposed_due_date else None,
+        "proposed_notes": payload.proposed_notes.strip() if payload.proposed_notes else None,
+        "requested_by_id": str(current_user.id),
+        "requested_by_name": current_user.employee.full_name if current_user.employee else current_user.username,
+        "requested_at": now_iso,
+        "status": "pending",
+    }
+    task.pending_change_request = change_obj
+    type_ar = {"deadline": "تمديد الموعد", "scope": "تغيير النطاق", "resources": "توفير موارد/دعم"}[req_type]
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"📝 [طلب {type_ar}] {payload.reason.strip()}"))
+    if task.assigned_by_id and task.assigned_by_id != current_user.id:
+        create_notification(
+            db=db,
+            recipient_user_id=task.assigned_by_id,
+            company_id=task.company_id,
+            event_type="task_change_requested",
+            title=f"طلب {type_ar} على المهمة: {task.title}",
+            message=payload.reason.strip(),
+            related_record_type="task",
+            related_record_id=task.id,
+        )
+    db.commit()
+    log_audit(
+        db=db, action="TASK_CHANGE_REQUESTED", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values=change_obj,
+    )
+    return success_response(data={"id": str(task.id), "pending_change_request": change_obj}, message=f"تم إرسال طلب {type_ar} للمدير للمراجعة")
+
+
+@router.post("/{task_id}/change-request/decide")
+def decide_task_change_request(
+    task_id: uuid.UUID,
+    payload: TaskChangeRequestDecision,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes Q, AJ->AK: Manager approves or rejects a pending modification/scope/deadline request."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="قرار الموافقة أو الرفض على طلب التعديل يتطلب صلاحية إدارية")
+
+    pending = dict(task.pending_change_request or {}) if isinstance(task.pending_change_request, dict) else None
+    if not pending or pending.get("status") != "pending":
+        raise HTTPException(status_code=400, detail="لا يوجد طلب تعديل معلق على هذه المهمة")
+
+    dec = (payload.decision or "").strip().lower()
+    if dec not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="القرار يجب أن يكون approve أو reject")
+
+    pending["status"] = "approved" if dec == "approve" else "rejected"
+    pending["decision_by_id"] = str(current_user.id)
+    pending["decision_by_name"] = current_user.username
+    pending["decision_notes"] = payload.decision_notes.strip() if payload.decision_notes else None
+    pending["decided_at"] = datetime.utcnow().isoformat()
+    task.pending_change_request = pending
+
+    if dec == "approve":
+        if pending.get("proposed_due_date"):
+            try:
+                task.due_date = date.fromisoformat(pending["proposed_due_date"])
+            except ValueError:
+                pass
+        if pending.get("proposed_notes"):
+            task.notes = f"{task.notes or ''}\n[تحديث معتمد]: {pending['proposed_notes']}".strip()
+        if payload.require_reack:
+            task.acknowledged_at = None
+
+    verdict_ar = "الموافقة على طلب التعديل وتحديث المهمة" if dec == "approve" else "رفض طلب التعديل"
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"⚖️ [{verdict_ar}] {payload.decision_notes or ''}".strip()))
+    if task.assigned_to and task.assigned_to.user:
+        create_notification(
+            db=db,
+            recipient_user_id=task.assigned_to.user.id,
+            company_id=task.company_id,
+            event_type="task_change_decided",
+            title=f"تم {verdict_ar}: {task.title}",
+            message=payload.decision_notes or verdict_ar,
+            related_record_type="task",
+            related_record_id=task.id,
+        )
+    db.commit()
+    log_audit(
+        db=db, action=f"TASK_CHANGE_{dec.upper()}", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values=pending,
+    )
+    return success_response(data={"id": str(task.id), "pending_change_request": pending, "due_date": task.due_date}, message=f"تم {verdict_ar}")
+
+
+@router.post("/{task_id}/objection/resolve")
+def resolve_task_objection(
+    task_id: uuid.UUID,
+    payload: TaskObjectionDecision,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes S->T: Manager resolves an employee's reasoned objection/rejection with 5 structured decisions."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="مراجعة الاعتراض واتخاذ القرار تتطلب صلاحية إدارية")
+
+    dec = (payload.decision or "").strip()
+    if dec not in ("confirm_assignment", "modify", "add_support", "reassign", "cancel"):
+        raise HTTPException(status_code=400, detail="قرار مراجعة الاعتراض غير صالح")
+
+    now = datetime.utcnow()
+    if dec == "confirm_assignment":
+        task.status = "Accepted"
+        task.accepted_at = now
+        msg = "تم تثبيت الإسناد واعتماد استمرار المهمة"
+    elif dec == "modify":
+        if payload.new_due_date:
+            task.due_date = payload.new_due_date
+        task.status = "Assigned"
+        task.accepted_at = None
+        task.acknowledged_at = None
+        msg = "تم تعديل تفاصيل المهمة وإعادة إسنادها للإقرار"
+    elif dec == "add_support":
+        task.status = "Accepted"
+        task.accepted_at = now
+        msg = "تم توفير دعم وموارد إضافية وتفعيل المهمة"
+    elif dec == "reassign":
+        if not payload.new_assigned_to_id:
+            raise HTTPException(status_code=400, detail="يرجى تحديد الموظف البديل لإعادة الإسناد")
+        validate_assignee(db, task.company_id, payload.new_assigned_to_id)
+        synced_uid, synced_eid = sync_task_assignee_fields(db, task.company_id, employee_id=payload.new_assigned_to_id)
+        task.assigned_to_id = synced_eid
+        task.assignee_id = synced_uid
+        task.status = "Assigned"
+        task.accepted_at = None
+        task.acknowledged_at = None
+        msg = "تمت إعادة إسناد المهمة لموظف بديل بنجاح"
+    else:  # cancel
+        task.status = "Cancelled"
+        msg = "تم إلغاء المهمة مع توثيق قرار مراجعة الاعتراض"
+
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"⚖️ [قرار مراجعة الاعتراض: {dec}] {payload.notes or msg}"))
+    db.commit()
+    log_audit(
+        db=db, action=f"TASK_OBJECTION_{dec.upper()}", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values={"decision": dec, "status": task.status, "notes": payload.notes},
+    )
+    return success_response(data={"id": str(task.id), "status": task.status, "decision": dec}, message=msg)
+
+
+@router.post("/{task_id}/archive")
+def archive_task(
+    task_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes BH->BI: Archive a Completed or Cancelled task while preserving full history."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="أرشفة المهمة تتطلب صلاحية إدارية")
+    if task.status not in ("Completed", "Cancelled"):
+        raise HTTPException(status_code=400, detail="يمكن أرشفة المهام المكتملة أو الملغاة فقط")
+
+    task.archived_at = datetime.utcnow()
+    task.status = "Archived"
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content="🗄️ تم إغلاق وأرشفة المهمة رسمياً"))
+    db.commit()
+    log_audit(
+        db=db, action="TASK_ARCHIVED", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values={"status": "Archived", "archived_at": task.archived_at.isoformat()},
+    )
+    return success_response(data={"id": str(task.id), "status": task.status, "archived_at": task.archived_at}, message="تمت أرشفة المهمة وحفظ سجلها بالكامل")
 
 
 @router.post("/{task_id}/reject")
