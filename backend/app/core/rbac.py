@@ -231,6 +231,49 @@ def get_user_effective_roles(user: User, company_id: Optional[uuid.UUID], db: Se
     return roles if roles else ["Employee"]
 
 
+MODULE_ACCESS_CATALOG: List[Dict[str, str]] = [
+    {"key": Module.TASKS, "label_ar": "المهام التشغيلية", "desc_ar": "عرض وتنفيذ المهام المسندة ومتابعة حالتها"},
+    {"key": Module.TICKETS, "label_ar": "مكتب المساعدة (Help Desk)", "desc_ar": "رفع ومتابعة تذاكر الدعم الفني"},
+    {"key": Module.SUBSCRIPTIONS, "label_ar": "الاشتراكات والتراخيص", "desc_ar": "الوصول لسجل الاشتراكات والتجديدات"},
+    {"key": Module.ASSETS, "label_ar": "الأصول التقنية", "desc_ar": "استعراض الأجهزة والمعدات التقنية"},
+    {"key": Module.CUSTODY, "label_ar": "العهدة والتسليم", "desc_ar": "عرض وإدارة عهد الأجهزة المسلمة"},
+    {"key": Module.EMPLOYEES, "label_ar": "الموظفون والهيكل", "desc_ar": "دليل الموظفين والفروع والأقسام"},
+    {"key": Module.INFRASTRUCTURE, "label_ar": "البنية التحتية", "desc_ar": "الخوادم والشبكات والأنظمة"},
+    {"key": Module.DIGITAL_ASSETS, "label_ar": "خزنة الأصول الرقمية", "desc_ar": "النطاقات والحسابات الرقمية"},
+    {"key": Module.REPORTS, "label_ar": "التقارير والتحليلات", "desc_ar": "مؤشرات الأداء والتقارير التشغيلية"},
+    {"key": Module.AUDIT, "label_ar": "سجل التدقيق", "desc_ar": "مراجعة سجل الحركات والتغييرات"},
+    {"key": Module.SETTINGS, "label_ar": "إعدادات النظام", "desc_ar": "التخصيص وإعدادات التكامل"},
+]
+
+ALLOWED_MODULE_OVERRIDE_KEYS = frozenset(item["key"] for item in MODULE_ACCESS_CATALOG)
+
+
+def _get_membership_module_overrides(
+    user: User, company_id: Optional[uuid.UUID], db: Session
+) -> Dict[str, bool]:
+    if not company_id:
+        return {}
+    membership = (
+        db.query(CompanyMembership)
+        .filter(
+            CompanyMembership.user_id == user.id,
+            CompanyMembership.company_id == company_id,
+            CompanyMembership.status == "Active",
+        )
+        .first()
+    )
+    raw = getattr(membership, "module_permissions", None) if membership else None
+    if isinstance(raw, str):
+        try:
+            import json
+            raw = json.loads(raw)
+        except Exception:
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: bool(v) for k, v in raw.items() if k in ALLOWED_MODULE_OVERRIDE_KEYS}
+
+
 def has_module_permission(
     user: User,
     module: str,
@@ -238,9 +281,20 @@ def has_module_permission(
     company_id: Optional[uuid.UUID],
     db: Session,
 ) -> bool:
-    """Verify if a user has permission to perform an action on a module."""
+    """Verify if a user has permission to perform an action on a module.
+    Respects per-user CompanyMembership.module_permissions overrides when configured by an Admin.
+    """
     if user.is_superadmin:
         return True
+
+    overrides = _get_membership_module_overrides(user, company_id, db)
+    if module in overrides:
+        if overrides[module] is False:
+            return False
+        if overrides[module] is True and (
+            action == Action.VIEW or (action == Action.CREATE and module in (Module.TICKETS, Module.TASKS))
+        ):
+            return True
 
     effective_roles = get_user_effective_roles(user, company_id, db)
 
@@ -251,6 +305,16 @@ def has_module_permission(
             return True
 
     return False
+
+
+def get_effective_module_access(
+    user: User, company_id: Optional[uuid.UUID], db: Session
+) -> Dict[str, bool]:
+    """Return resolved module-level access booleans for navigation and admin permission toggles."""
+    return {
+        item["key"]: has_module_permission(user, item["key"], Action.VIEW, company_id, db)
+        for item in MODULE_ACCESS_CATALOG
+    }
 
 
 def require_permission(module: str, action: str):

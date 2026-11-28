@@ -44,27 +44,28 @@ interface NavItem {
   section: "work" | "ops" | "admin";
   icon: React.ReactNode;
   managerOnly?: boolean;
+  moduleKey?: string;
 }
 
 const NAV_ITEMS: NavItem[] = [
   { name: "أعمالي", href: "/my-work", section: "work", icon: <Inbox className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "لوحة التحكم", href: "/", section: "work", icon: <LayoutDashboard className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "مكتب المساعدة", href: "/tickets", section: "work", icon: <Headphones className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "المهام", href: "/tasks", section: "work", icon: <CheckSquare className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "مكتب المساعدة", href: "/tickets", section: "work", moduleKey: "tickets", icon: <Headphones className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "المهام", href: "/tasks", section: "work", moduleKey: "tasks", icon: <CheckSquare className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "الموافقات والتغييرات", href: "/approvals", section: "work", icon: <ShieldCheck className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
 
-  { name: "الأصول التقنية", href: "/assets", section: "ops", icon: <AssetIcon size={18} /> },
-  { name: "العهدة والتسليم", href: "/custody", section: "ops", icon: <CustodyIcon size={18} /> },
-  { name: "البنية التحتية", href: "/infrastructure", section: "ops", icon: <SwitchIcon size={18} /> },
-  { name: "الاشتراكات والتراخيص", href: "/subscriptions", section: "ops", icon: <CreditCard className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "خزنة الأصول الرقمية", href: "/digital-assets", section: "ops", icon: <VaultIcon size={18} /> },
+  { name: "الأصول التقنية", href: "/assets", section: "ops", moduleKey: "assets", icon: <AssetIcon size={18} /> },
+  { name: "العهدة والتسليم", href: "/custody", section: "ops", moduleKey: "custody", icon: <CustodyIcon size={18} /> },
+  { name: "البنية التحتية", href: "/infrastructure", section: "ops", moduleKey: "infrastructure", icon: <SwitchIcon size={18} /> },
+  { name: "الاشتراكات والتراخيص", href: "/subscriptions", section: "ops", moduleKey: "subscriptions", icon: <CreditCard className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "خزنة الأصول الرقمية", href: "/digital-assets", section: "ops", moduleKey: "digital_assets", icon: <VaultIcon size={18} /> },
 
-  { name: "الموظفون", href: "/employees", section: "admin", icon: <Users className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "الموظفون", href: "/employees", section: "admin", moduleKey: "employees", icon: <Users className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "الهيكل التنظيمي", href: "/companies", section: "admin", icon: <Building2 className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "التقارير والتحليلات", href: "/reports", section: "admin", icon: <BarChart3 className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "التقارير والتحليلات", href: "/reports", section: "admin", moduleKey: "reports", icon: <BarChart3 className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "قاعدة المعرفة", href: "/help", section: "admin", icon: <BookOpen className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "التوزيع و SLA", href: "/settings/work-management", section: "admin", icon: <SlidersHorizontal className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
-  { name: "الإعدادات", href: "/settings", section: "admin", icon: <Settings className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "التوزيع و SLA", href: "/settings/work-management", section: "admin", moduleKey: "settings", icon: <SlidersHorizontal className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
+  { name: "الإعدادات", href: "/settings", section: "admin", moduleKey: "settings", icon: <Settings className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
 ];
 
 interface SidebarProps {
@@ -90,8 +91,21 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
   );
 
   const visibleItems = useMemo(
-    () => NAV_ITEMS.filter((item) => !item.managerOnly || isManagerOrAdmin),
-    [isManagerOrAdmin]
+    () =>
+      NAV_ITEMS.filter((item) => {
+        if (item.managerOnly && !isManagerOrAdmin) return false;
+        if (
+          item.moduleKey &&
+          user &&
+          !user.is_superadmin &&
+          user.module_access &&
+          item.moduleKey in user.module_access
+        ) {
+          return user.module_access[item.moduleKey] === true;
+        }
+        return true;
+      }),
+    [isManagerOrAdmin, user]
   );
 
   // Longest-prefix matching prevents highlighting both /settings and /settings/work-management

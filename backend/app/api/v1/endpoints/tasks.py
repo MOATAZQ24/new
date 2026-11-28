@@ -462,6 +462,9 @@ def list_tasks(
     """status accepts a stage key (new, in_progress, waiting, completed, rejected, cancelled, active, overdue)
     or an exact stored status. Overdue is derived from due_date and is independent of the stored status."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TASKS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى قسم المهام")
     effective_search = q if (isinstance(q, str) and q.strip()) else search
     query = _filtered_task_query(
         db, current_user, target_cid, branch_id=branch_id, project_id=project_id, assigned_to_id=assigned_to_id, filter_mode=filter_mode,

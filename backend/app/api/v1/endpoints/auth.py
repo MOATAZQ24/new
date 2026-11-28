@@ -229,7 +229,10 @@ def get_me(request: Request, current_user: User = Depends(get_current_user), db:
         except ValueError:
             pass
 
-    roles = get_user_roles(current_user, db, uuid.UUID(active_company_id) if active_company_id else None)
+    active_uuid = uuid.UUID(active_company_id) if active_company_id else None
+    roles = get_user_roles(current_user, db, active_uuid)
+    from app.core.rbac import get_effective_module_access
+    module_access = get_effective_module_access(current_user, active_uuid, db)
 
     full_name = current_user.employee.full_name if current_user.employee else current_user.username
 
@@ -241,6 +244,7 @@ def get_me(request: Request, current_user: User = Depends(get_current_user), db:
         "is_superadmin": current_user.is_superadmin,
         "must_change_password": getattr(current_user, "must_change_password", False),
         "roles": roles,
+        "module_access": module_access,
         "companies": companies,
         "active_company_id": active_company_id,
         "employee_id": str(current_user.employee_id) if current_user.employee_id else None,

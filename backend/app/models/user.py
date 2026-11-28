@@ -8,7 +8,7 @@
 
 import uuid
 from datetime import datetime, date
-from typing import Optional, List
+from typing import Optional, List, Any
 
 from sqlalchemy import (
     String,
@@ -17,6 +17,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     Integer,
+    JSON,
     ForeignKey,
     UniqueConstraint,
     Index,
@@ -184,6 +185,8 @@ class CompanyMembership(UUIDMixin, TimestampMixin, Base):
         nullable=True,
     )
     assigned_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    module_permissions: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
+    module_permissions: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
 
     user: Mapped["User"] = relationship("User", foreign_keys=[user_id], back_populates="company_memberships")
     company: Mapped["Company"] = relationship("Company", foreign_keys=[company_id])

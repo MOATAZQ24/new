@@ -8,7 +8,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from "react";
-import { Shield, Send, Bell, Settings, UserPlus, CheckCircle2, Lock } from "lucide-react";
+import { Shield, Send, Bell, Settings, UserPlus, CheckCircle2, Lock, RotateCcw, SlidersHorizontal } from "lucide-react";
 import { api } from "@/lib/api";
 import { useToast } from "@/context/ToastContext";
 import TelegramLinkingModal from "@/components/telegram/TelegramLinkingModal";
@@ -35,6 +35,9 @@ interface AccessProfileData {
     data_scope: string;
     allowed_modules: string[];
   };
+  module_access?: Record<string, boolean>;
+  module_overrides?: Record<string, boolean>;
+  module_catalog?: { key: string; label_ar: string; desc_ar: string }[];
   available_roles: string[];
   can_edit_access: boolean;
 }
@@ -70,6 +73,8 @@ export function EmployeeAccessPanel({
   const [accountStatus, setAccountStatus] = useState("Active");
   const [newPassword, setNewPassword] = useState("");
   const [tgNotifs, setTgNotifs] = useState(true);
+  const [moduleAccess, setModuleAccess] = useState<Record<string, boolean>>({});
+  const [savingModules, setSavingModules] = useState(false);
 
   // Account creation fields (when employee has no linked account yet)
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -91,6 +96,7 @@ export function EmployeeAccessPanel({
       setRoleName(d.user?.role_name || "Employee");
       setAccountStatus(d.user?.account_status || "Active");
       setTgNotifs(Boolean(d.telegram?.notifications_enabled));
+      setModuleAccess(d.module_access || {});
       setNewEmail(d.email || "");
     } catch {
       setData(null);
@@ -135,6 +141,38 @@ export function EmployeeAccessPanel({
       toast.error(err instanceof Error ? err.message : "تعذر تحديث صلاحيات الموظف");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleToggleModule = async (moduleKey: string) => {
+    if (!data?.can_edit_access || !data.has_user_account || data.user?.is_superadmin) return;
+    const nextMap = { ...moduleAccess, [moduleKey]: !moduleAccess[moduleKey] };
+    setModuleAccess(nextMap);
+    setSavingModules(true);
+    try {
+      await api.put(`/employees/${employeeId}/access`, { module_permissions: nextMap });
+      toast.success(nextMap[moduleKey] ? "تم تفعيل صلاحية الوصول للقسم" : "تم إغلاق الوصول للقسم");
+      onUpdated?.();
+    } catch (err: unknown) {
+      setModuleAccess(moduleAccess);
+      toast.error(err instanceof Error ? err.message : "تعذر تحديث صلاحية القسم");
+    } finally {
+      setSavingModules(false);
+    }
+  };
+
+  const handleResetModules = async () => {
+    if (!data?.can_edit_access || !data.has_user_account) return;
+    setSavingModules(true);
+    try {
+      await api.put(`/employees/${employeeId}/access`, { reset_module_permissions: true });
+      toast.success("تمت إعادة ضبط صلاحيات الأقسام حسب الدور الافتراضي");
+      await loadAccess();
+      onUpdated?.();
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : "تعذر إعادة الضبط");
+    } finally {
+      setSavingModules(false);
     }
   };
 
@@ -403,6 +441,68 @@ export function EmployeeAccessPanel({
           </div>
         </div>
       </div>
+
+      {/* Card 3: Easy Module Access Toggles (Subscriptions, Help Desk, Assets, etc.) */}
+      {data.has_user_account && data.module_catalog && data.module_catalog.length > 0 && (
+        <div className="bg-[var(--surface)] rounded-2xl border border-[var(--border)] p-5 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border)]">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-xl bg-[#123D32]/10 text-[#123D32] dark:text-emerald-400 flex items-center justify-center">
+                <SlidersHorizontal size={16} />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-[var(--text)]">صلاحيات الوصول للأقسام والوحدات</h3>
+                <p className="text-[11px] text-[var(--text-3)]">
+                  فعّل أو أوقف وصول الموظف لأي قسم بضغطة واحدة (الاشتراكات، مكتب المساعدة، الأصول، التقارير...)
+                </p>
+              </div>
+            </div>
+            {data.can_edit_access && !data.user?.is_superadmin && (
+              <button
+                type="button"
+                disabled={savingModules}
+                onClick={() => void handleResetModules()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[var(--border)] hover:bg-[var(--surface-2)] text-[11px] font-bold text-[var(--text-2)] transition cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw size={13} />
+                <span>إعادة ضبط حسب الدور</span>
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {data.module_catalog.map((mod) => {
+              const enabled = Boolean(moduleAccess[mod.key]);
+              const locked = !data.can_edit_access || Boolean(data.user?.is_superadmin) || savingModules;
+              return (
+                <button
+                  key={mod.key}
+                  type="button"
+                  disabled={locked}
+                  onClick={() => void handleToggleModule(mod.key)}
+                  className={`flex items-center justify-between gap-3 p-3 rounded-xl border text-right transition-all ${
+                    enabled
+                      ? "border-[#187A5A]/40 bg-[#187A5A]/[0.06] dark:bg-emerald-950/30"
+                      : "border-[var(--border)] bg-[var(--surface-2)]/60 opacity-80"
+                  } ${locked ? "cursor-default" : "cursor-pointer hover:border-[#187A5A]"}`}
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[var(--text)] truncate">{mod.label_ar}</div>
+                    <div className="text-[10px] text-[var(--text-3)] truncate mt-0.5">{mod.desc_ar}</div>
+                  </div>
+                  <div
+                    className={`w-10 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${
+                      enabled ? "bg-[#187A5A] justify-start" : "bg-slate-300 dark:bg-slate-700 justify-end"
+                    }`}
+                  >
+                    <span className="w-4 h-4 rounded-full bg-white shadow-xs block" />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <TelegramLinkingModal
         isOpen={tgModalOpen}

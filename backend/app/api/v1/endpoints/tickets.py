@@ -406,6 +406,9 @@ def list_tickets(
     db: Session = Depends(get_db),
 ):
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
 
     # Apply saved view filters as defaults when saved_view_id is specified
     if saved_view_id and isinstance(saved_view_id, uuid.UUID):
@@ -892,6 +895,9 @@ def get_tickets_summary(
 ):
     """Authoritative KPI summary for helpdesk tickets strictly scoped to company/branch/role."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
     ctx = resolve_scope_context(db, current_user, target_cid)
     query = apply_scope_filter(db.query(HelpDeskTicket), HelpDeskTicket, ctx)
 
@@ -1020,6 +1026,9 @@ def list_problems(
 ):
     """List Problem Management records for recurring technical incident analysis."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
     query = db.query(ProblemRecord).filter(ProblemRecord.company_id == target_cid)
     if status_filter:
         query = query.filter(ProblemRecord.status == status_filter)
@@ -1087,6 +1096,9 @@ def list_knowledge_articles(
 ):
     """Deterministic fast search of verified Knowledge Base articles without AI."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
     query = db.query(KnowledgeArticle).filter(KnowledgeArticle.company_id == target_cid)
 
     user_roles = get_user_roles(current_user, db, company_id=target_cid)
@@ -1175,6 +1187,9 @@ def list_service_catalog_items(
 ):
     """List service catalog items with automatic enterprise seeding if empty."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
 
     # Automatic idempotent seeding if catalog is empty for this company
     existing_count = db.query(ServiceCatalogItem).filter(ServiceCatalogItem.company_id == target_cid).count()
@@ -1325,6 +1340,9 @@ def list_ticket_approvals(
 ):
     """List service desk approvals for current user or company."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
     user_roles = get_user_roles(current_user, db, company_id=target_cid)
     is_mgmt = any(r in ["Super Admin", "Company Admin", "IT Manager", "Finance Manager"] for r in user_roles)
 
@@ -1429,6 +1447,9 @@ def list_service_workflows(
 ):
     """List service workflows for the company."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
 
     # Check if empty, seed defaults
     existing_count = db.query(ServiceWorkflow).filter(ServiceWorkflow.company_id == target_cid).count()
@@ -1524,6 +1545,9 @@ def list_sla_policies(
 ):
     """List SLA Policies for the company."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TICKETS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى مكتب المساعدة")
 
     # Check if empty, seed defaults
     existing_count = db.query(SlaPolicy).filter(SlaPolicy.company_id == target_cid).count()

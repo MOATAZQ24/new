@@ -186,6 +186,28 @@ def test_broadcast_department_claim_and_employee_access():
         if os.path.isfile(local_p):
             os.remove(local_p)
 
+        # 6. Verify per-user module access toggles (Subscriptions ON, Help Desk OFF, then Reset)
+        app.dependency_overrides[get_current_user] = lambda: admin
+        r_mod_on = client.put(
+            f"/api/v1/employees/{fahad_emp.id}/access",
+            json={"module_permissions": {"subscriptions": True, "tickets": False}},
+        )
+        assert r_mod_on.status_code == 200, r_mod_on.text
+
+        app.dependency_overrides[get_current_user] = lambda: fahad_user
+        r_subs_ok = client.get("/api/v1/subscriptions")
+        assert r_subs_ok.status_code == 200, f"Expected 200 when subscriptions enabled: {r_subs_ok.text}"
+        r_tkt_deny = client.get("/api/v1/tickets")
+        assert r_tkt_deny.status_code == 403, f"Expected 403 when tickets disabled: {r_tkt_deny.status_code}"
+
+        # Reset back to role defaults
+        app.dependency_overrides[get_current_user] = lambda: admin
+        r_mod_reset = client.put(
+            f"/api/v1/employees/{fahad_emp.id}/access",
+            json={"reset_module_permissions": True},
+        )
+        assert r_mod_reset.status_code == 200, r_mod_reset.text
+
         print("ALL PHASE 2 BROADCAST, TELEGRAM CLAIM/ACK, ATTACHMENTS & EMPLOYEE ACCESS TESTS PASSED!")
     finally:
         app.dependency_overrides.clear()

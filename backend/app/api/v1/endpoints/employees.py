@@ -1197,6 +1197,9 @@ class EmployeeAccessUpdate(__import__("pydantic").BaseModel):
     password: Optional[str] = None
     # Optional quick Telegram notifications toggle
     telegram_notifications_enabled: Optional[bool] = None
+    # Per-user module access toggles (e.g. {"subscriptions": true, "tickets": false})
+    module_permissions: Optional[dict[str, bool]] = None
+    reset_module_permissions: bool = False
 
 
 _ASSIGNABLE_ROLES = ["Employee", "IT Technician", "IT Manager", "Company Admin", "Auditor"]
@@ -1237,6 +1240,22 @@ def get_employee_access_profile(
         TelegramUserLink.company_id == emp.company_id,
     ).first()
 
+    from app.core.rbac import (
+        MODULE_ACCESS_CATALOG,
+        _get_membership_module_overrides,
+        get_effective_module_access,
+    )
+    module_access = (
+        get_effective_module_access(linked_user, emp.company_id, db)
+        if linked_user
+        else {item["key"]: False for item in MODULE_ACCESS_CATALOG}
+    )
+    module_overrides = (
+        _get_membership_module_overrides(linked_user, emp.company_id, db)
+        if linked_user
+        else {}
+    )
+
     return success_response(
         data={
             "employee_id": str(emp.id),
@@ -1264,6 +1283,9 @@ def get_employee_access_profile(
                 "data_scope": tlink.data_scope if tlink else "Self",
                 "allowed_modules": (tlink.allowed_modules or []) if tlink else [],
             },
+            "module_access": module_access,
+            "module_overrides": module_overrides,
+            "module_catalog": MODULE_ACCESS_CATALOG,
             "available_roles": _ASSIGNABLE_ROLES,
             "can_edit_access": current_user.is_superadmin or any(
                 r in ("Super Admin", "Company Admin") for r in get_user_roles(current_user, db, emp.company_id)
@@ -1374,6 +1396,25 @@ def update_employee_access_profile(
             # Sync legacy UserRole if this is their primary company
             db.query(UserRole).filter(UserRole.user_id == linked_user.id).delete()
             db.add(UserRole(user_id=linked_user.id, role_id=role_obj.id))
+
+        # Apply per-user module access toggles (Subscriptions, Help Desk, Assets, etc.)
+        if payload.reset_module_permissions or payload.module_permissions is not None:
+            from app.core.rbac import ALLOWED_MODULE_OVERRIDE_KEYS
+
+            mem = db.query(CompanyMembership).filter(
+                CompanyMembership.user_id == linked_user.id,
+                CompanyMembership.company_id == emp.company_id,
+            ).first()
+            if mem:
+                if payload.reset_module_permissions:
+                    mem.module_permissions = None
+                elif payload.module_permissions is not None:
+                    cleaned = {
+                        k: bool(v)
+                        for k, v in payload.module_permissions.items()
+                        if k in ALLOWED_MODULE_OVERRIDE_KEYS
+                    }
+                    mem.module_permissions = cleaned
 
     if payload.telegram_notifications_enabled is not None:
         tlink = db.query(TelegramUserLink).filter(
