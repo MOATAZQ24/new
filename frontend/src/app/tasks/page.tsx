@@ -1426,31 +1426,8 @@ export default function TasksPage() {
               />
             </div>
 
-            {/* Filter Dropdowns */}
+            {/* Filter Dropdowns (Progressive Disclosure: Status visible + Advanced Filters toggle) */}
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              {/* الموظف */}
-              <select
-                value={filterAssigneeId}
-                onChange={(e) => setFilterAssigneeId(e.target.value)}
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">الموظف (الكل)</option>
-                {filterEmployees.map((emp) => (
-                  <option key={emp.id} value={emp.id}>{emp.full_name}</option>
-                ))}
-              </select>
-
-              {/* الإدارة / القسم */}
-              <select
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">الإدارة / القسم (الكل)</option>
-                <option value="it">تقنية المعلومات</option>
-                <option value="ops">العمليات والتشغيل</option>
-                <option value="hr">الموارد البشرية</option>
-                <option value="finance">المالية</option>
-              </select>
-
               {/* الحالة */}
               <select
                 value={statusFilter}
@@ -1464,44 +1441,79 @@ export default function TasksPage() {
                 <option value="overdue">متأخرة</option>
               </select>
 
-              {/* الأولوية */}
-              <select
-                value={priorityFilter}
-                onChange={(e) => setPriorityFilter(e.target.value)}
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">الأولوية (الكل)</option>
-                <option value="Critical">حرج جداً</option>
-                <option value="Urgent">عاجل</option>
-                <option value="High">مرتفع</option>
-                <option value="Medium">متوسط</option>
-                <option value="Low">منخفض</option>
-              </select>
-
-              {/* معيار الفرز والترتيب */}
-              <select
-                value={sortBy}
-                onChange={(e) => {
-                  setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc" | "priority_desc");
-                  setPage(1);
-                }}
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="updated_desc">الفرز: آخر تحديث</option>
-                <option value="priority_desc">الفرز: الأكثر إلحاحاً</option>
-                <option value="created_desc">الفرز: الأحدث إنشاءً</option>
-                <option value="due_asc">الفرز: الأقرب موعداً</option>
-              </select>
-
-              {/* Reset Filter Button */}
               <button
                 type="button"
-                onClick={resetAllFilters}
-                title="إعادة تعيين الفلاتر"
-                className="h-10 w-10 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 hover:bg-[var(--surface-2)] dark:hover:bg-slate-700 text-[var(--text-2)] dark:text-slate-300 flex items-center justify-center transition cursor-pointer"
+                onClick={() => setShowAdvancedFilters((v) => !v)}
+                className={`h-10 px-3.5 rounded-xl border text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                  showAdvancedFilters || filterAssigneeId || priorityFilter || sortBy !== "updated_desc"
+                    ? "border-[#187A5A] bg-[#187A5A]/10 text-[#123D32] dark:text-emerald-300"
+                    : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-primary"
+                }`}
               >
-                <Filter size={16} />
+                <Filter size={14} />
+                <span>فلاتر متقدمة</span>
+                {(filterAssigneeId || priorityFilter || sortBy !== "updated_desc") && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[#123D32] text-white text-[10px]">
+                    {[filterAssigneeId, priorityFilter, sortBy !== "updated_desc" ? "1" : ""].filter(Boolean).length}
+                  </span>
+                )}
               </button>
+
+              {showAdvancedFilters && (
+                <div className="igos-fade-in flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  {isTasksManager && (
+                    <select
+                      value={filterAssigneeId}
+                      onChange={(e) => setFilterAssigneeId(e.target.value)}
+                      className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+                    >
+                      <option value="">الموظف (الكل)</option>
+                      {filterEmployees.map((emp) => (
+                        <option key={emp.id} value={emp.id}>{emp.full_name}</option>
+                      ))}
+                    </select>
+                  )}
+
+                  {/* الأولوية */}
+                  <select
+                    value={priorityFilter}
+                    onChange={(e) => setPriorityFilter(e.target.value)}
+                    className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+                  >
+                    <option value="">الأولوية (الكل)</option>
+                    <option value="Critical">حرج جداً</option>
+                    <option value="Urgent">عاجل</option>
+                    <option value="High">مرتفع</option>
+                    <option value="Medium">متوسط</option>
+                    <option value="Low">منخفض</option>
+                  </select>
+
+                  {/* معيار الفرز والترتيب */}
+                  <select
+                    value={sortBy}
+                    onChange={(e) => {
+                      setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc" | "priority_desc");
+                      setPage(1);
+                    }}
+                    className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+                  >
+                    <option value="updated_desc">الفرز: آخر تحديث</option>
+                    <option value="priority_desc">الفرز: الأكثر إلحاحاً</option>
+                    <option value="created_desc">الفرز: الأحدث إنشاءً</option>
+                    <option value="due_asc">الفرز: الأقرب موعداً</option>
+                  </select>
+
+                  {/* Reset Filter Button */}
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    title="إعادة تعيين الفلاتر"
+                    className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 hover:border-rose-400 text-[var(--text-2)] dark:text-slate-300 text-xs font-bold transition cursor-pointer"
+                  >
+                    إعادة تعيين
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
