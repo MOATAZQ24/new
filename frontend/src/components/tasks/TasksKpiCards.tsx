@@ -7,16 +7,8 @@
  * ==============================================================================
  */
 
-
 import React from "react";
-import {
-  Layers,
-  Hourglass,
-  PlayCircle,
-  CheckCircle2,
-  Clock,
-  Info,
-} from "lucide-react";
+import { Hourglass, PlayCircle, CheckCircle2, Clock } from "lucide-react";
 
 interface TasksKpiCardsProps {
   total: number;
@@ -39,53 +31,22 @@ export function TasksKpiCards({
   activeFilter,
   onFilterClick,
 }: TasksKpiCardsProps) {
-  // Compute completion rate if not explicitly supplied
   const rate =
     completionRate !== undefined
       ? completionRate
       : total > 0
       ? Math.round((completedCount / total) * 100)
-      : 72;
-
-  // SVG Circular progress ring calculations
-  const radius = 28;
-  const circumference = 2 * Math.PI * radius;
-  const strokeDashoffset = circumference - (rate / 100) * circumference;
+      : 0;
 
   return (
-    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-      {/* 1. إجمالي المهام */}
+    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* 1. بانتظار القبول */}
       <button
         type="button"
-        onClick={() => onFilterClick?.("all")}
-        className={`group bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right transition-all duration-200 cursor-pointer shadow-xs hover:shadow-md flex flex-col justify-between ${
-          activeFilter === "all" || !activeFilter
-            ? "border-primary/70 dark:border-primary ring-2 ring-primary/20"
-            : "border-[var(--border)] dark:border-slate-800 hover:border-primary/50"
-        }`}
-      >
-        <div className="flex items-center justify-between w-full">
-          <span className="text-xs font-semibold text-[var(--text-3)] dark:text-slate-400">
-            إجمالي المهام
-          </span>
-          <div className="w-8 h-8 rounded-xl bg-primary/10 dark:bg-primary/20 text-primary flex items-center justify-center">
-            <Layers size={17} />
-          </div>
-        </div>
-        <div className="mt-3">
-          <span className="text-2xl font-black text-[var(--text)] dark:text-white tracking-tight">
-            {total}
-          </span>
-        </div>
-      </button>
-
-      {/* 2. بانتظار القبول */}
-      <button
-        type="button"
-        onClick={() => onFilterClick?.("new")}
-        className={`group bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right transition-all duration-200 cursor-pointer shadow-xs hover:shadow-md flex flex-col justify-between ${
+        onClick={() => onFilterClick?.(activeFilter === "new" ? "all" : "new")}
+        className={`igos-card-interactive bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right cursor-pointer shadow-xs flex flex-col justify-between ${
           activeFilter === "new"
-            ? "border-indigo-500/80 dark:border-indigo-500 ring-2 ring-indigo-500/10"
+            ? "border-indigo-500 ring-2 ring-indigo-500/15"
             : "border-[var(--border)] dark:border-slate-800 hover:border-indigo-300"
         }`}
       >
@@ -101,16 +62,17 @@ export function TasksKpiCards({
           <span className="text-2xl font-black text-[var(--text)] dark:text-white tracking-tight">
             {newCount}
           </span>
+          <span className="text-[11px] text-[var(--text-3)]">من {total}</span>
         </div>
       </button>
 
-      {/* 3. قيد التنفيذ */}
+      {/* 2. قيد التنفيذ */}
       <button
         type="button"
-        onClick={() => onFilterClick?.("in_progress")}
-        className={`group bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right transition-all duration-200 cursor-pointer shadow-xs hover:shadow-md flex flex-col justify-between ${
+        onClick={() => onFilterClick?.(activeFilter === "in_progress" ? "all" : "in_progress")}
+        className={`igos-card-interactive bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right cursor-pointer shadow-xs flex flex-col justify-between ${
           activeFilter === "in_progress"
-            ? "border-sky-500/80 dark:border-sky-500 ring-2 ring-sky-500/10"
+            ? "border-sky-500 ring-2 ring-sky-500/15"
             : "border-[var(--border)] dark:border-slate-800 hover:border-sky-300"
         }`}
       >
@@ -126,24 +88,53 @@ export function TasksKpiCards({
           <span className="text-2xl font-black text-[var(--text)] dark:text-white tracking-tight">
             {inProgressCount}
           </span>
+          <span className="text-[11px] text-[var(--text-3)]">نشطة الآن</span>
         </div>
       </button>
 
-      {/* 4. مكتملة */}
+      {/* 3. متأخرة (Time-based Overlay) */}
       <button
         type="button"
-        onClick={() => onFilterClick?.("completed")}
-        className={`group bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right transition-all duration-200 cursor-pointer shadow-xs hover:shadow-md flex flex-col justify-between ${
+        onClick={() => onFilterClick?.(activeFilter === "overdue" ? "all" : "overdue")}
+        className={`igos-card-interactive bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right cursor-pointer shadow-xs flex flex-col justify-between ${
+          activeFilter === "overdue"
+            ? "border-rose-500 ring-2 ring-rose-500/15"
+            : overdueCount > 0
+            ? "border-rose-200 dark:border-rose-900/60 hover:border-rose-400"
+            : "border-[var(--border)] dark:border-slate-800 hover:border-rose-300"
+        }`}
+      >
+        <div className="flex items-center justify-between w-full">
+          <span className="text-xs font-semibold text-[var(--text-3)] dark:text-slate-400">
+            متأخرة عن الموعد
+          </span>
+          <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+            <Clock size={16} />
+          </div>
+        </div>
+        <div className="mt-3 flex items-baseline justify-between">
+          <span className={`text-2xl font-black tracking-tight ${overdueCount > 0 ? "text-rose-600 dark:text-rose-400" : "text-[var(--text)] dark:text-white"}`}>
+            {overdueCount}
+          </span>
+          <span className="text-[11px] text-[var(--text-3)]">تحتاج متابعة</span>
+        </div>
+      </button>
+
+      {/* 4. مكتملة + نسبة الإنجاز الفعلية */}
+      <button
+        type="button"
+        onClick={() => onFilterClick?.(activeFilter === "completed" ? "all" : "completed")}
+        className={`igos-card-interactive bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right cursor-pointer shadow-xs flex flex-col justify-between ${
           activeFilter === "completed"
-            ? "border-sky-500/80 dark:border-sky-500 ring-2 ring-sky-500/10"
-            : "border-[var(--border)] dark:border-slate-800 hover:border-sky-300"
+            ? "border-emerald-500 ring-2 ring-emerald-500/15"
+            : "border-[var(--border)] dark:border-slate-800 hover:border-emerald-300"
         }`}
       >
         <div className="flex items-center justify-between w-full">
           <span className="text-xs font-semibold text-[var(--text-3)] dark:text-slate-400">
             مكتملة
           </span>
-          <div className="w-8 h-8 rounded-xl bg-sky-50 dark:bg-sky-950/40 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+          <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
             <CheckCircle2 size={16} />
           </div>
         </div>
@@ -151,76 +142,11 @@ export function TasksKpiCards({
           <span className="text-2xl font-black text-[var(--text)] dark:text-white tracking-tight">
             {completedCount}
           </span>
-        </div>
-      </button>
-
-      {/* 5. متأخرة */}
-      <button
-        type="button"
-        onClick={() => onFilterClick?.("overdue")}
-        className={`group bg-[var(--surface)] dark:bg-slate-900 border rounded-2xl p-4 text-right transition-all duration-200 cursor-pointer shadow-xs hover:shadow-md flex flex-col justify-between ${
-          activeFilter === "overdue"
-            ? "border-rose-500/80 dark:border-rose-500 ring-2 ring-rose-500/10"
-            : "border-[var(--border)] dark:border-slate-800 hover:border-rose-300"
-        }`}
-      >
-        <div className="flex items-center justify-between w-full">
-          <span className="text-xs font-semibold text-[var(--text-3)] dark:text-slate-400">
-            متأخرة
-          </span>
-          <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center">
-            <Clock size={16} />
-          </div>
-        </div>
-        <div className="mt-3 flex items-baseline justify-between">
-          <span className="text-2xl font-black text-[var(--text)] dark:text-white tracking-tight">
-            {overdueCount}
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+            {rate}% إنجاز
           </span>
         </div>
       </button>
-
-      {/* 6. معدل الإنجاز Circular Ring */}
-      <div className="bg-[var(--surface)] dark:bg-slate-900 border border-[var(--border)] dark:border-slate-800 rounded-2xl p-4 text-right shadow-xs flex flex-col justify-between">
-        <div className="flex items-center justify-between w-full">
-          <span className="text-xs font-semibold text-[var(--text-3)] dark:text-slate-400">
-            معدل الإنجاز
-          </span>
-          <span
-            className="text-[var(--text-3)] hover:text-slate-600 cursor-pointer"
-            title="نسبة المهام المكتملة إلى إجمالي المهام"
-          >
-            <Info size={14} />
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-center">
-          <div className="relative w-16 h-16 flex items-center justify-center">
-            <svg className="w-16 h-16 -rotate-90 transform" viewBox="0 0 68 68">
-              <circle
-                cx="34"
-                cy="34"
-                r={radius}
-                className="stroke-slate-100 dark:stroke-slate-800"
-                strokeWidth="6"
-                fill="none"
-              />
-              <circle
-                cx="34"
-                cy="34"
-                r={radius}
-                className="stroke-blue-600 dark:stroke-blue-400 transition-all duration-700 ease-out"
-                strokeWidth="6"
-                strokeDasharray={circumference}
-                strokeDashoffset={strokeDashoffset}
-                strokeLinecap="round"
-                fill="none"
-              />
-            </svg>
-            <span className="absolute text-sm font-black text-[var(--text)] dark:text-white">
-              {rate}%
-            </span>
-          </div>
-        </div>
-      </div>
     </div>
   );
 }

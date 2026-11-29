@@ -8,6 +8,7 @@
  */
 
 import React, { useState, useEffect, useCallback } from "react";
+import Link from "next/link";
 import DashboardLayout from "@/components/layout/DashboardLayout";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { TableSkeleton } from "@/components/ui/TableSkeleton";
@@ -280,14 +281,25 @@ export default function UnifiedRequestCenterPage() {
           title="مركز الطلبات الموحد"
           description="بوابة موحدة لجميع طلبات التمديد، إعادة الإسناد، المساندة، تعارض الأولويات، الصلاحيات، الأصول، والمراجعة الإدارية"
           actions={
-            <button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123D32] hover:bg-[#187A5A] text-white text-sm font-bold transition cursor-pointer shadow-sm"
-            >
-              <FilePlus2 size={16} />
-              <span>تقديم طلب جديد</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {data?.can_approve && (
+                <Link
+                  href="/approvals"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] hover:border-[#187A5A] text-[var(--text)] text-xs font-bold transition"
+                >
+                  <ArrowUpRight size={14} />
+                  <span>اعتمادات الشراء والموازنة</span>
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#123D32] hover:bg-[#187A5A] text-white text-sm font-bold transition cursor-pointer shadow-sm"
+              >
+                <FilePlus2 size={16} />
+                <span>تقديم طلب جديد</span>
+              </button>
+            </div>
           }
         />
 

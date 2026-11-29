@@ -47,28 +47,53 @@ interface UnreadNotificationItem {
   created_at: string;
 }
 
-const QUICK_ROUTES: { title: string; subtitle: string; href: string; keywords: string }[] = [
+const QUICK_ROUTES: {
+  title: string;
+  subtitle: string;
+  href: string;
+  keywords: string;
+  moduleKey?: string;
+  managerOnly?: boolean;
+}[] = [
   { title: "أعمالي", subtitle: "My Work", href: "/my-work", keywords: "أعمالي my work" },
+  { title: "مركز الطلبات", subtitle: "Request Center", href: "/requests", keywords: "طلبات اعتمادات requests approvals" },
   { title: "لوحة التحكم", subtitle: "Dashboard", href: "/", keywords: "رئيسية لوحة dashboard" },
-  { title: "مكتب المساعدة", subtitle: "Help Desk", href: "/tickets", keywords: "تذاكر دعم بلاغ helpdesk tickets" },
-  { title: "إدارة المهام", subtitle: "Tasks", href: "/tasks", keywords: "مهام tasks كانبان" },
-  { title: "التوزيع و SLA", subtitle: "Work Management", href: "/settings/work-management", keywords: "توزيع sla فرق قواعد" },
-  { title: "الأصول التقنية", subtitle: "IT Assets", href: "/assets", keywords: "أصول لابتوب أجهزة assets" },
-  { title: "العهدة والتسليم", subtitle: "Custody", href: "/custody", keywords: "عهدة تسليم custody" },
-  { title: "البنية التحتية", subtitle: "Infrastructure", href: "/infrastructure", keywords: "خوادم شبكات ip infrastructure" },
-  { title: "خزنة الأصول الرقمية", subtitle: "Digital Vault", href: "/digital-assets", keywords: "خزنة رقمية vault" },
-  { title: "الاشتراكات والتراخيص", subtitle: "Subscriptions", href: "/subscriptions", keywords: "اشتراكات تراخيص subscriptions" },
-  { title: "الموظفون", subtitle: "Employees", href: "/employees", keywords: "موظف موظفين employees" },
-  { title: "الشركات والفروع", subtitle: "Companies", href: "/companies", keywords: "شركات فروع companies" },
-  { title: "التقارير والتصدير", subtitle: "Reports", href: "/reports", keywords: "تقارير تصدير csv reports" },
-  { title: "الإعدادات", subtitle: "Settings", href: "/settings", keywords: "إعدادات مظهر settings" },
+  { title: "مكتب المساعدة", subtitle: "Help Desk", href: "/tickets", keywords: "تذاكر دعم بلاغ helpdesk tickets", moduleKey: "tickets" },
+  { title: "إدارة المهام", subtitle: "Tasks", href: "/tasks", keywords: "مهام tasks كانبان", moduleKey: "tasks" },
+  { title: "اعتمادات الشراء", subtitle: "Purchase Approvals", href: "/approvals", keywords: "شراء موافقات approvals", managerOnly: true },
+  { title: "التوزيع و SLA", subtitle: "Work Management", href: "/settings/work-management", keywords: "توزيع sla فرق قواعد", moduleKey: "settings", managerOnly: true },
+  { title: "الأصول التقنية", subtitle: "IT Assets", href: "/assets", keywords: "أصول لابتوب أجهزة assets", moduleKey: "assets" },
+  { title: "العهدة والتسليم", subtitle: "Custody", href: "/custody", keywords: "عهدة تسليم custody", moduleKey: "custody" },
+  { title: "البنية التحتية", subtitle: "Infrastructure", href: "/infrastructure", keywords: "خوادم شبكات ip infrastructure", moduleKey: "infrastructure" },
+  { title: "خزنة الأصول الرقمية", subtitle: "Digital Vault", href: "/digital-assets", keywords: "خزنة رقمية vault", moduleKey: "digital_assets" },
+  { title: "الاشتراكات والتراخيص", subtitle: "Subscriptions", href: "/subscriptions", keywords: "اشتراكات تراخيص subscriptions", moduleKey: "subscriptions" },
+  { title: "الموظفون", subtitle: "Employees", href: "/employees", keywords: "موظف موظفين employees", moduleKey: "employees", managerOnly: true },
+  { title: "الشركات والفروع", subtitle: "Companies", href: "/companies", keywords: "شركات فروع companies", managerOnly: true },
+  { title: "التقارير والتصدير", subtitle: "Reports", href: "/reports", keywords: "تقارير تصدير csv reports", moduleKey: "reports", managerOnly: true },
+  { title: "الإعدادات", subtitle: "Settings", href: "/settings", keywords: "إعدادات مظهر settings", moduleKey: "settings", managerOnly: true },
 ];
 
-function getQuickRouteResults(query: string): SearchResultItem[] {
+function getQuickRouteResults(
+  query: string,
+  user: { is_superadmin?: boolean; roles?: string[]; module_access?: Record<string, boolean> } | null
+): SearchResultItem[] {
   const qLower = query.toLowerCase();
-  return QUICK_ROUTES.filter(
-    (r) => r.title.toLowerCase().includes(qLower) || r.subtitle.toLowerCase().includes(qLower) || r.keywords.toLowerCase().includes(qLower)
-  )
+  const isManagerOrAdmin = Boolean(
+    user?.is_superadmin ||
+      user?.roles?.some((r) => ["Super Admin", "Company Admin", "IT Manager"].includes(r))
+  );
+  return QUICK_ROUTES.filter((r) => {
+    if (r.moduleKey && user && !user.is_superadmin && user.module_access && r.moduleKey in user.module_access) {
+      if (user.module_access[r.moduleKey] !== true) return false;
+    } else if (r.managerOnly && !isManagerOrAdmin) {
+      return false;
+    }
+    return (
+      r.title.toLowerCase().includes(qLower) ||
+      r.subtitle.toLowerCase().includes(qLower) ||
+      r.keywords.toLowerCase().includes(qLower)
+    );
+  })
     .slice(0, 4)
     .map((r) => ({ id: `route-${r.href}`, type: "route", title: r.title, subtitle: r.subtitle, href: r.href, badge: "صفحة" }));
 }
@@ -189,7 +214,7 @@ export function TopNav({ mobileMenuOpen = false, onOpenMobileMenu }: TopNavProps
     let cancelled = false;
     if (debouncedQuery.length < 2) return;
     const revision = searchRevisionRef.current;
-    const matchedRoutes = getQuickRouteResults(debouncedQuery);
+    const matchedRoutes = getQuickRouteResults(debouncedQuery, user);
 
     const runSearch = async () => {
       setSearching(true);
@@ -221,7 +246,7 @@ export function TopNav({ mobileMenuOpen = false, onOpenMobileMenu }: TopNavProps
     };
     void runSearch();
     return () => { cancelled = true; };
-  }, [debouncedQuery]);
+  }, [debouncedQuery, user]);
 
   const navigateSearchItem = (href: string) => {
     setOpenPopover(null);

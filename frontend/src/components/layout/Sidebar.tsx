@@ -53,7 +53,6 @@ const NAV_ITEMS: NavItem[] = [
   { name: "لوحة التحكم", href: "/", section: "work", icon: <LayoutDashboard className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "مكتب المساعدة", href: "/tickets", section: "work", moduleKey: "tickets", icon: <Headphones className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "المهام", href: "/tasks", section: "work", moduleKey: "tasks", icon: <CheckSquare className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "اعتمادات الشراء", href: "/approvals", section: "work", icon: <ShieldCheck className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
 
   { name: "الأصول التقنية", href: "/assets", section: "ops", moduleKey: "assets", icon: <AssetIcon size={18} /> },
   { name: "العهدة والتسليم", href: "/custody", section: "ops", moduleKey: "custody", icon: <CustodyIcon size={18} /> },

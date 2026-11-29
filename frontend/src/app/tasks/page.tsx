@@ -1273,7 +1273,6 @@ export default function TasksPage() {
             inProgressCount={inProgressCount}
             completedCount={completedCount}
             overdueCount={overdueCount}
-            completionRate={72}
             activeFilter={statusFilter || (overdueOnly ? "overdue" : "all")}
             onFilterClick={(filterKey) => {
               if (filterKey === "all") {
