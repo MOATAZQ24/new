@@ -512,27 +512,32 @@ export function TasksSplitDrawer({
             </span>
           </div>
 
-          {/* تاريخ الإسناد */}
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-3)] flex items-center gap-1.5">
-              <Calendar size={14} />
-              <span>تاريخ الإنشاء</span>
-            </span>
-            <span className="font-semibold text-[var(--text)]">
-              {formatArabicDateTime(task.created_at)}
-            </span>
-          </div>
-
-          {/* الإدارة / القسم */}
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-3)] flex items-center gap-1.5">
-              <Building size={14} />
-              <span>الفريق / الإدارة</span>
-            </span>
-            <span className="font-semibold text-[var(--text)]">
-              {task.team_name || task.department || "تقنية المعلومات"}
-            </span>
-          </div>
+          {/* تفاصيل إضافية (Progressive Disclosure) */}
+          <details className="pt-1 border-t border-[var(--border)]/60">
+            <summary className="text-[11px] font-bold text-[var(--text-3)] hover:text-[var(--text)] cursor-pointer select-none">
+              تفاصيل إضافية (تاريخ الإنشاء والإدارة)
+            </summary>
+            <div className="mt-2 space-y-2 igos-fade-in">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-3)] flex items-center gap-1.5">
+                  <Calendar size={14} />
+                  <span>تاريخ الإنشاء</span>
+                </span>
+                <span className="font-semibold text-[var(--text)]">
+                  {formatArabicDateTime(task.created_at)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-3)] flex items-center gap-1.5">
+                  <Building size={14} />
+                  <span>الفريق / الإدارة</span>
+                </span>
+                <span className="font-semibold text-[var(--text)]">
+                  {task.team_name || task.department || "تقنية المعلومات"}
+                </span>
+              </div>
+            </div>
+          </details>
         </div>
 
         {/* 4.5 Task Lifecycle Governance Panel (Change Requests, Objections, Structured Rework, Archival) */}

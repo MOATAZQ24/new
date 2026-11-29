@@ -376,7 +376,7 @@ export default function UnifiedRequestCenterPage() {
               return (
                 <div
                   key={item.id}
-                  className="p-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  className="igos-card-interactive p-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4"
                 >
                   <div className="space-y-1.5 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
