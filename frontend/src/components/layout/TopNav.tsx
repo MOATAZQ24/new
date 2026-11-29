@@ -345,7 +345,7 @@ export function TopNav({ mobileMenuOpen = false, onOpenMobileMenu }: TopNavProps
               const val = e.target.value;
               searchRevisionRef.current += 1;
               setSearchQuery(val);
-              setSearchResults(val.trim() ? getQuickRouteResults(val.trim()) : []);
+              setSearchResults(val.trim() ? getQuickRouteResults(val.trim(), user) : []);
               setSearching(false);
               setActiveSearchIndex(-1);
               setOpenPopover("search");

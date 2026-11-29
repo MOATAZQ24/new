@@ -35,18 +35,19 @@
 **Files:**
 - Modify: `frontend/src/styles/tokens.css`
 - Modify: `frontend/src/lib/designTokens.ts`
+- Modify: `frontend/src/lib/themes.ts`
+- Modify: `frontend/src/context/WorkspaceContext.tsx`
 - Modify: `frontend/src/app/globals.css`
-- Modify: `frontend/src/context/CustomizationContext.tsx` only where its defaults conflict with the shared tokens
-- Test: `frontend/tests/a11y/a11y.spec.ts`
+- Test: `frontend/tests/visual/theme-tokens.spec.ts`
 
 **Interfaces:**
 - Consumes: Existing CSS custom properties, theme persistence, IBM Plex Sans Arabic, and Inter.
 - Produces: One coherent semantic palette: evergreen `#123D32`, green `#187A5A`, bronze `#C5A46D`, mist `#F5F7F8`, white `#FFFFFF`, and dark slate `#17211F`; preserve semantic status colors and existing token names where consumers depend on them.
 
-- [ ] **Step 1: Add focused accessibility assertions** for visible keyboard focus and the existing reduced-motion behavior at shared controls.
-- [ ] **Step 2: Run the focused accessibility test** and record current failures before styling changes.
-- [ ] **Step 3: Normalize shared theme tokens** in the listed files without changing component behavior or removing compatibility aliases.
-- [ ] **Step 4: Verify light/dark contrast, RTL/LTR typography, focus styles, and reduced-motion behavior** with the focused test and frontend lint.
+- [ ] **Step 1: Add focused theme assertions** for the default preset's brand colors and surfaces in light and dark modes.
+- [ ] **Step 2: Run the focused theme test** and confirm the current blue defaults fail the expected evergreen/gold assertions.
+- [ ] **Step 3: Normalize fallback tokens and the active default preset** in the listed files without changing custom preset behavior or removing compatibility aliases.
+- [ ] **Step 4: Verify default colors in both modes, preserved custom presets, visible focus, and reduced-motion behavior** with the focused test and frontend lint.
 
 ### Task 2: Consolidate role-aware navigation and document capability gaps
 
