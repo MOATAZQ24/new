@@ -2001,6 +2001,75 @@ def archive_task(
     return success_response(data={"id": str(task.id), "status": task.status, "archived_at": task.archived_at}, message="تمت أرشفة المهمة وحفظ سجلها بالكامل")
 
 
+@router.post("/{task_id}/hold")
+def hold_task(
+    task_id: uuid.UUID,
+    payload: TaskBlockRequest,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Pause a task officially (On Hold) with mandatory reason and SLA pause."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="إيقاف المهمة مؤقتاً يتطلب صلاحية إدارية")
+    if task.status in ("Completed", "Cancelled", "Archived"):
+        raise HTTPException(status_code=400, detail="لا يمكن إيقاف مهمة مكتملة أو ملغاة أو مؤرشفة")
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="يجب ذكر سبب الإيقاف المؤقت")
+
+    prev_status = task.status
+    task.status = "On Hold"
+    task.on_hold_reason = reason
+    task.on_hold_at = datetime.utcnow()
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"⏸️ [إيقاف مؤقت - On Hold] {reason}"))
+    db.commit()
+    log_audit(
+        db=db, action="TASK_ON_HOLD", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        old_values={"status": prev_status},
+        new_values={"status": "On Hold", "on_hold_reason": reason},
+    )
+    return success_response(
+        data={"id": str(task.id), "status": task.status, "on_hold_reason": task.on_hold_reason, "on_hold_at": task.on_hold_at},
+        message="تم إيقاف المهمة مؤقتاً وتعليق احتساب SLA",
+    )
+
+
+@router.post("/{task_id}/resume")
+def resume_held_task(
+    task_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Resume a task from On Hold back to In Progress."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="استئناف المهمة الموقوفة يتطلب صلاحية إدارية")
+    if task.status != "On Hold":
+        raise HTTPException(status_code=400, detail="المهمة ليست في حالة إيقاف مؤقت")
+
+    task.status = "In Progress"
+    task.on_hold_reason = None
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content="▶️ تم استئناف تنفيذ المهمة وإعادة تفعيل SLA"))
+    db.commit()
+    log_audit(
+        db=db, action="TASK_RESUMED", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        old_values={"status": "On Hold"},
+        new_values={"status": "In Progress"},
+    )
+    return success_response(data={"id": str(task.id), "status": task.status}, message="تم استئناف المهمة بنجاح")
+
+
 @router.post("/{task_id}/reject")
 def reject_task_endpoint(
     task_id: uuid.UUID,

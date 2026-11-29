@@ -72,6 +72,8 @@ def _migrate_columns():
             ("tasks", "rework_reason_code", "VARCHAR(50)", "VARCHAR(50)"),
             ("tasks", "pending_change_request", "TEXT", "JSONB"),
             ("tasks", "archived_at", "DATETIME", "TIMESTAMP"),
+            ("tasks", "on_hold_reason", "TEXT", "TEXT"),
+            ("tasks", "on_hold_at", "DATETIME", "TIMESTAMP"),
             ("notifications", "priority", "VARCHAR(50) DEFAULT 'Normal'", "VARCHAR(50) DEFAULT 'Normal'"),
             ("telegram_user_links", "notifications_enabled", "BOOLEAN DEFAULT 1", "BOOLEAN DEFAULT TRUE"),
             ("telegram_user_links", "allowed_modules", "TEXT", "JSONB"),

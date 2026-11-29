@@ -210,6 +210,7 @@ export function TasksSplitDrawer({
     "In Progress": { label: "قيد التنفيذ", dot: "bg-blue-600" },
     "Submitted for Review": { label: "قيد المراجعة", dot: "bg-indigo-500" },
     Blocked: { label: "معلّق لوجود عائق", dot: "bg-rose-500" },
+    "On Hold": { label: "موقوفة مؤقتاً", dot: "bg-amber-500" },
     Rejected: { label: "مرفوضة / اعتراض", dot: "bg-rose-600" },
     Cancelled: { label: "ملغاة", dot: "bg-slate-400" },
     Archived: { label: "مؤرشفة", dot: "bg-slate-500" },

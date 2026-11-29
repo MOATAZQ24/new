@@ -311,6 +311,52 @@ export function TaskLifecyclePanel({
             <span>أرشفة المهمة رسمياً</span>
           </button>
         )}
+
+        {canManage && status === "On Hold" && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api.post(`/tasks/${taskId}/resume`);
+                toast.success("تم استئناف المهمة وإعادة تفعيل SLA");
+                onRefresh();
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "فشل استئناف المهمة");
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition cursor-pointer disabled:opacity-50"
+          >
+            <span>استئناف المهمة</span>
+          </button>
+        )}
+
+        {canManage && ["Accepted", "In Progress", "Rework Required"].includes(status) && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={async () => {
+              const reason = window.prompt("أدخل سبب الإيقاف المؤقت (On Hold):");
+              if (!reason || !reason.trim()) return;
+              setBusy(true);
+              try {
+                await api.post(`/tasks/${taskId}/hold`, { reason: reason.trim() });
+                toast.success("تم إيقاف المهمة مؤقتاً وتعليق SLA");
+                onRefresh();
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : "فشل الإيقاف المؤقت");
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 font-bold transition cursor-pointer disabled:opacity-50"
+          >
+            <span>إيقاف مؤقت (On Hold)</span>
+          </button>
+        )}
       </div>
 
       {showChangeForm && (

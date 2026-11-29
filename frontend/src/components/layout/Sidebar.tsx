@@ -49,10 +49,11 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { name: "أعمالي", href: "/my-work", section: "work", icon: <Inbox className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "مركز الطلبات", href: "/requests", section: "work", icon: <ShieldCheck className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "لوحة التحكم", href: "/", section: "work", icon: <LayoutDashboard className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "مكتب المساعدة", href: "/tickets", section: "work", moduleKey: "tickets", icon: <Headphones className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "المهام", href: "/tasks", section: "work", moduleKey: "tasks", icon: <CheckSquare className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "الموافقات والتغييرات", href: "/approvals", section: "work", icon: <ShieldCheck className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "اعتمادات الشراء", href: "/approvals", section: "work", icon: <ShieldCheck className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
 
   { name: "الأصول التقنية", href: "/assets", section: "ops", moduleKey: "assets", icon: <AssetIcon size={18} /> },
   { name: "العهدة والتسليم", href: "/custody", section: "ops", moduleKey: "custody", icon: <CustodyIcon size={18} /> },
@@ -60,12 +61,12 @@ const NAV_ITEMS: NavItem[] = [
   { name: "الاشتراكات والتراخيص", href: "/subscriptions", section: "ops", moduleKey: "subscriptions", icon: <CreditCard className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "خزنة الأصول الرقمية", href: "/digital-assets", section: "ops", moduleKey: "digital_assets", icon: <VaultIcon size={18} /> },
 
-  { name: "الموظفون", href: "/employees", section: "admin", moduleKey: "employees", icon: <Users className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "الهيكل التنظيمي", href: "/companies", section: "admin", icon: <Building2 className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
-  { name: "التقارير والتحليلات", href: "/reports", section: "admin", moduleKey: "reports", icon: <BarChart3 className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "الموظفون", href: "/employees", section: "admin", moduleKey: "employees", icon: <Users className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
+  { name: "الهيكل التنظيمي", href: "/companies", section: "admin", icon: <Building2 className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
+  { name: "التقارير والتحليلات", href: "/reports", section: "admin", moduleKey: "reports", icon: <BarChart3 className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
   { name: "قاعدة المعرفة", href: "/help", section: "admin", icon: <BookOpen className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
   { name: "التوزيع و SLA", href: "/settings/work-management", section: "admin", moduleKey: "settings", icon: <SlidersHorizontal className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
-  { name: "الإعدادات", href: "/settings", section: "admin", moduleKey: "settings", icon: <Settings className="h-[18px] w-[18px]" strokeWidth={1.5} /> },
+  { name: "الإعدادات", href: "/settings", section: "admin", moduleKey: "settings", icon: <Settings className="h-[18px] w-[18px]" strokeWidth={1.5} />, managerOnly: true },
 ];
 
 interface SidebarProps {
@@ -93,7 +94,7 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
   const visibleItems = useMemo(
     () =>
       NAV_ITEMS.filter((item) => {
-        if (item.managerOnly && !isManagerOrAdmin) return false;
+        // Explicit per-user module_access override takes precedence when enabled
         if (
           item.moduleKey &&
           user &&
@@ -103,6 +104,7 @@ export function Sidebar({ mobileOpen = false, onCloseMobile }: SidebarProps) {
         ) {
           return user.module_access[item.moduleKey] === true;
         }
+        if (item.managerOnly && !isManagerOrAdmin) return false;
         return true;
       }),
     [isManagerOrAdmin, user]

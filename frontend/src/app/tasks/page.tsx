@@ -175,6 +175,13 @@ export default function TasksPage() {
   const [filterMode, setFilterMode] = useState<"all" | "my">("all");
   const [sortBy, setSortBy] = useState<"created_desc" | "due_asc" | "updated_desc" | "priority_desc">("updated_desc");
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const isTasksManager = Boolean(
+    user?.is_superadmin ||
+      (user?.roles || []).some((r) =>
+        ["Super Admin", "Group Admin", "Company Admin", "IT Manager", "Department Manager", "Manager"].includes(r)
+      )
+  );
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalFiltered, setTotalFiltered] = useState(0);
@@ -1326,30 +1333,34 @@ export default function TasksPage() {
                 <CalendarDays size={15} />
                 <span>تقويم</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setActiveViewMode("timeline")}
-                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                  activeViewMode === "timeline"
-                    ? "bg-primary text-primary-foreground shadow-xs"
-                    : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
-                }`}
-              >
-                <GanttChartSquare size={15} />
-                <span>مخططات</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveViewMode("workload")}
-                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                  activeViewMode === "workload"
-                    ? "bg-primary text-primary-foreground shadow-xs"
-                    : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
-                }`}
-              >
-                <UsersIcon size={15} />
-                <span>أحمال العمل</span>
-              </button>
+              {isTasksManager && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveViewMode("timeline")}
+                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                      activeViewMode === "timeline"
+                        ? "bg-primary text-primary-foreground shadow-xs"
+                        : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    <GanttChartSquare size={15} />
+                    <span>مخططات</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveViewMode("workload")}
+                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                      activeViewMode === "workload"
+                        ? "bg-primary text-primary-foreground shadow-xs"
+                        : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    <UsersIcon size={15} />
+                    <span>أحمال العمل</span>
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Scope Tabs on Right (in RTL) */}

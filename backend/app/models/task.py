@@ -83,6 +83,8 @@ class Task(UUIDMixin, TimestampMixin, Base):
     rework_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     pending_change_request: Mapped[Optional[Any]] = mapped_column(JSON, nullable=True)
     archived_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    on_hold_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    on_hold_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     related_asset_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
