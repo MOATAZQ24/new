@@ -7,7 +7,43 @@
 import uuid
 from datetime import datetime, date
 from typing import Optional, List, Any
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
+
+
+def _coerce_date_or_datetime_str(val: Any) -> Optional[date]:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        if "T" in s:
+            s = s.split("T", 1)[0]
+        elif " " in s:
+            s = s.split(" ", 1)[0]
+        try:
+            return date.fromisoformat(s[:10])
+        except ValueError:
+            pass
+    return val
+
+
+def _promote_due_datetime_to_deadline(data: Any) -> Any:
+    if isinstance(data, dict):
+        raw_due = data.get("due_date")
+        if isinstance(raw_due, str) and ("T" in raw_due or ":" in raw_due):
+            if not data.get("deadline_at"):
+                try:
+                    data["deadline_at"] = datetime.fromisoformat(raw_due.replace("Z", "+00:00"))
+                    if not data.get("deadline_type") or data.get("deadline_type") == "duration":
+                        data["deadline_type"] = "fixed_datetime"
+                except ValueError:
+                    pass
+    return data
 
 
 class TaskCommentBase(BaseModel):
@@ -45,6 +81,16 @@ class TaskBase(BaseModel):
     target_duration_minutes: Optional[int] = None
     deadline_at: Optional[datetime] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_deadline_from_due_date(cls, data: Any) -> Any:
+        return _promote_due_datetime_to_deadline(data)
+
+    @field_validator("start_date", "due_date", mode="before")
+    @classmethod
+    def _normalize_dates(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
+
 
 class TaskCreate(TaskBase):
     company_id: Optional[uuid.UUID] = None
@@ -60,6 +106,7 @@ class TaskCreate(TaskBase):
     project_id: Optional[uuid.UUID] = None
     attachments: Optional[Any] = None
     notify_telegram: Optional[bool] = True
+    requires_review: Optional[bool] = True
     is_broadcast: Optional[bool] = False
     broadcast_mode: Optional[str] = None
     is_accountable: Optional[bool] = True
@@ -70,7 +117,10 @@ class TaskBroadcastCreate(BaseModel):
     description: Optional[str] = None
     priority: str = "Medium"
     broadcast_mode: str = "individual"  # individual, shared, announcement
-    recipient_ids: List[uuid.UUID]
+    # Target audience: employees (explicit list), department, branch, or company (all active employees)
+    target_type: str = "employees"
+    recipient_ids: List[uuid.UUID] = []
+    department_id: Optional[uuid.UUID] = None
     accountable_id: Optional[uuid.UUID] = None  # for shared mode
     deadline_type: str = "duration"
     target_duration_minutes: Optional[int] = None
@@ -78,7 +128,18 @@ class TaskBroadcastCreate(BaseModel):
     deadline_at: Optional[datetime] = None
     company_id: Optional[uuid.UUID] = None
     branch_id: Optional[uuid.UUID] = None
+    attachments: Optional[Any] = None
     notify_telegram: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_deadline_from_due_date(cls, data: Any) -> Any:
+        return _promote_due_datetime_to_deadline(data)
+
+    @field_validator("due_date", mode="before")
+    @classmethod
+    def _normalize_due_date(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
 
 
 class TaskParticipantResponse(BaseModel):
@@ -116,6 +177,16 @@ class TaskUpdate(BaseModel):
     voice_note_url: Optional[str] = None
     voice_note_duration: Optional[int] = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _extract_deadline_from_due_date(cls, data: Any) -> Any:
+        return _promote_due_datetime_to_deadline(data)
+
+    @field_validator("start_date", "due_date", mode="before")
+    @classmethod
+    def _normalize_dates(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
+
 
 class TaskBlockRequest(BaseModel):
     reason: str
@@ -129,7 +200,38 @@ class TaskSubmitReviewRequest(BaseModel):
 
 class TaskReviewRequest(BaseModel):
     review_notes: Optional[str] = None
+    rework_reason_code: Optional[str] = None  # incomplete | incorrect_result | non_compliant | missing_evidence
     attachments: Optional[Any] = None
+
+
+class TaskChangeRequestCreate(BaseModel):
+    request_type: str = "deadline"  # deadline | scope | resources
+    reason: str
+    proposed_due_date: Optional[date] = None
+    proposed_notes: Optional[str] = None
+
+    @field_validator("proposed_due_date", mode="before")
+    @classmethod
+    def _norm_proposed_due(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
+
+
+class TaskChangeRequestDecision(BaseModel):
+    decision: str  # approve | reject
+    decision_notes: Optional[str] = None
+    require_reack: bool = True
+
+
+class TaskObjectionDecision(BaseModel):
+    decision: str  # confirm_assignment | modify | add_support | reassign | cancel
+    notes: Optional[str] = None
+    new_assigned_to_id: Optional[uuid.UUID] = None
+    new_due_date: Optional[date] = None
+
+    @field_validator("new_due_date", mode="before")
+    @classmethod
+    def _norm_new_due(cls, v: Any) -> Optional[date]:
+        return _coerce_date_or_datetime_str(v)
 
 
 class TaskRouteAttachmentsRequest(BaseModel):

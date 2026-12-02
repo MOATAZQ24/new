@@ -70,7 +70,7 @@ export function MasterDetailLayout({
           ref={detailContainerRef}
           className={`hidden lg:flex flex-col h-full overflow-hidden transition-all duration-200 min-w-0 ${
             hasSelection
-              ? "flex-1 min-w-[350px] opacity-100"
+              ? "flex-1 min-w-[350px] opacity-100 igos-drawer-in"
               : "hidden opacity-0"
           }`}
         >
@@ -79,8 +79,14 @@ export function MasterDetailLayout({
 
         {/* 3. DETAIL PANEL CONTAINER - MOBILE OVERLAY / SLIDE-OVER (< lg) */}
         {hasSelection && detailContent && (
-          <div className="block lg:hidden fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex flex-col justify-end animate-in fade-in duration-200">
-            <div className="bg-card w-full max-h-[88vh] rounded-t-3xl border-t border-border flex flex-col shadow-2xl animate-in slide-in-from-bottom duration-250">
+          <div
+            onClick={onCloseDetail}
+            className="block lg:hidden fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex flex-col justify-end igos-fade-in"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-card w-full max-h-[88vh] rounded-t-3xl border-t border-border flex flex-col shadow-2xl igos-sheet-up"
+            >
               {/* Mobile Drawer Grabber & Header */}
               <div className="px-4 py-3 border-b border-border/60 flex items-center justify-between shrink-0">
                 <button

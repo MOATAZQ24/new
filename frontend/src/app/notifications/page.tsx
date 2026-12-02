@@ -34,8 +34,9 @@ interface NotificationItem {
 export default function NotificationsPage() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [unreadOnly, setUnreadOnly] = useState(true);
   const [priorityFilter, setPriorityFilter] = useState<string>("");
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
   const loadNotifications = useCallback(async () => {
     try {
@@ -174,8 +175,32 @@ export default function NotificationsPage() {
               <p className="text-xs text-[var(--text-3)] mt-1">ستصلك التنبيهات هنا فور حدوث أي إجراء يتعلق بك</p>
             </div>
           ) : (
-            <div className="divide-y divide-[var(--border)]">
-              {notifications.map((n) => {
+            (() => {
+              const priorityList = notifications.filter(
+                (n) => n.priority === "Urgent" || n.priority === "Critical" || n.priority === "High"
+              );
+              const routineList = notifications.filter(
+                (n) => n.priority !== "Urgent" && n.priority !== "Critical" && n.priority !== "High"
+              );
+
+              const groupLabel = (eventType: string): string => {
+                const et = (eventType || "").toLowerCase();
+                if (et.includes("task")) return "تحديثات المهام";
+                if (et.includes("ticket")) return "تحديثات مكتب المساعدة";
+                if (et.includes("request")) return "تحديثات مركز الطلبات";
+                if (et.includes("custody") || et.includes("asset")) return "العهدة والأصول";
+                if (et.includes("subscription")) return "الاشتراكات والتراخيص";
+                return "تحديثات عامة";
+              };
+
+              const groupedRoutine = routineList.reduce<Record<string, NotificationItem[]>>((acc, item) => {
+                const label = groupLabel(item.event_type);
+                if (!acc[label]) acc[label] = [];
+                acc[label].push(item);
+                return acc;
+              }, {});
+
+              const renderRow = (n: NotificationItem) => {
                 const isRead = !!n.read_at;
                 const isUrgent = n.priority === "Urgent" || n.priority === "Critical";
                 return (
@@ -223,8 +248,59 @@ export default function NotificationsPage() {
                     )}
                   </div>
                 );
-              })}
-            </div>
+              };
+
+              return (
+                <div className="divide-y divide-[var(--border)]">
+                  {priorityList.length > 0 && (
+                    <div>
+                      <div className="px-4 py-2.5 bg-rose-50/50 dark:bg-rose-950/20 border-b border-[var(--border)] text-xs font-bold text-rose-700 dark:text-rose-300">
+                        تنبيهات عاجلة ومرتفعة الأهمية ({priorityList.length})
+                      </div>
+                      <div className="divide-y divide-[var(--border)]">
+                        {priorityList.map(renderRow)}
+                      </div>
+                    </div>
+                  )}
+
+                  {Object.entries(groupedRoutine).map(([label, items]) => {
+                    const isOpen = Boolean(expandedGroups[label]) || priorityList.length === 0;
+                    const groupUnread = items.filter((i) => !i.read_at).length;
+                    return (
+                      <div key={label}>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedGroups((prev) => ({ ...prev, [label]: !isOpen }))
+                          }
+                          className="w-full px-4 py-3 bg-[var(--surface-2)]/60 hover:bg-[var(--surface-2)] flex items-center justify-between text-xs font-bold text-[var(--text)] transition cursor-pointer"
+                        >
+                          <span className="flex items-center gap-2">
+                            <span>{label}</span>
+                            <span className="px-2 py-0.5 rounded-full bg-[var(--surface)] border border-[var(--border)] text-[11px] text-[var(--text-2)]">
+                              {items.length}
+                            </span>
+                            {groupUnread > 0 && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#123D32] text-white text-[10px]">
+                                {groupUnread} جديد
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[11px] text-[var(--text-3)]">
+                            {isOpen ? "إخفاء" : "عرض التحديثات"}
+                          </span>
+                        </button>
+                        {isOpen && (
+                          <div className="igos-fade-in divide-y divide-[var(--border)]">
+                            {items.map(renderRow)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()
           )}
         </div>
       </div>

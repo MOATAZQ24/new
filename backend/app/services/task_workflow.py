@@ -209,21 +209,31 @@ def transition(db: Session, task: Task, actor: Actor, action: str, reason: Optio
         raise WorkflowError("reason_required", "يلزم إدخال السبب أو نص السؤال.")
 
     now = datetime.utcnow()
-    task.status = target
+    requires_manager_review = bool(
+        action == "complete"
+        and not actor.privileged
+        and task.assigned_by_id
+        and (not actor.user_id or str(task.assigned_by_id) != str(actor.user_id))
+    )
+    effective_target = "Submitted for Review" if requires_manager_review else target
+    task.status = effective_target
     if action in ("accept", "start") and not task.acknowledged_at:
         task.acknowledged_at = now
     if action == "accept":
         task.accepted_at = now
     elif action == "complete":
-        task.completed_at, task.is_blocked = now, False
-        task.reviewer_id = actor.user_id if actor.privileged else task.reviewer_id
+        if requires_manager_review:
+            task.submitted_for_review_at, task.is_blocked = now, False
+        else:
+            task.completed_at, task.is_blocked = now, False
+            task.reviewer_id = actor.user_id if actor.privileged else task.reviewer_id
     elif action == "reject":
         task.blocker_reason = f"سبب الرفض: {reason}"
         task.review_notes = f"سبب الرفض: {reason}"
     elif action == "reopen":
         task.completed_at = None
         task.blocker_reason = None
-    if action != "complete" and previous in ("Completed",):
+    if effective_target != "Completed" and previous in ("Completed",):
         task.completed_at = None
     if actor.user_id:
         db.add(TaskComment(task_id=task.id, user_id=actor.user_id, content=_history_text(action, actor, reason)))
@@ -236,6 +246,8 @@ def transition(db: Session, task: Task, actor: Actor, action: str, reason: Optio
 
 def _confirmation(action: str, task: Task, reason: Optional[str]) -> str:
     ref = task_ref(task)
+    if action == "complete" and task.status == "Submitted for Review":
+        return f"📋 تم رفع المهمة {ref} للمراجعة واعتماد الإدارة."
     return {
         "accept": f"✅ تم قبول المهمة {ref}. حالتها الآن: قيد التنفيذ.",
         "start": f"🚀 تم بدء العمل على المهمة {ref}.",

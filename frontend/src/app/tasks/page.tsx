@@ -65,6 +65,8 @@ import TaskAnalyticsView from "@/components/tasks/TaskAnalyticsView";
 import { TaskWorkloadView } from "@/components/work-management/TaskWorkloadView";
 import { workApi } from "@/lib/workApi";
 import RelativeScheduler from "@/components/tasks/RelativeScheduler";
+import { BroadcastAssignmentForm } from "@/components/tasks/BroadcastAssignmentForm";
+import type { PendingChangeRequest } from "@/components/tasks/TaskLifecyclePanel";
 import { MobileToolbar } from "@/components/mobile/MobileToolbar";
 import { MobileFilterSheet } from "@/components/mobile/MobileFilterSheet";
 import { MobileTaskCard } from "@/components/mobile/MobileTaskCard";
@@ -138,6 +140,10 @@ interface CommentItem {
 interface TaskDetail extends TaskItem {
   team_name?: string;
   resolution_due_at?: string;
+  requires_review?: boolean;
+  rework_reason_code?: string | null;
+  pending_change_request?: PendingChangeRequest | null;
+  archived_at?: string | null;
   attachments?: { name?: string; url?: string; size?: string | number }[] | string[] | null;
   comments: CommentItem[];
   telegram_info?: {
@@ -167,8 +173,15 @@ export default function TasksPage() {
   const [filterAssigneeId, setFilterAssigneeId] = useState("");
   const [overdueOnly, setOverdueOnly] = useState(false);
   const [filterMode, setFilterMode] = useState<"all" | "my">("all");
-  const [sortBy, setSortBy] = useState<"created_desc" | "due_asc" | "updated_desc">("created_desc");
+  const [sortBy, setSortBy] = useState<"created_desc" | "due_asc" | "updated_desc" | "priority_desc">("updated_desc");
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const isTasksManager = Boolean(
+    user?.is_superadmin ||
+      (user?.roles || []).some((r) =>
+        ["Super Admin", "Group Admin", "Company Admin", "IT Manager", "Department Manager", "Manager"].includes(r)
+      )
+  );
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalFiltered, setTotalFiltered] = useState(0);
@@ -188,32 +201,8 @@ export default function TasksPage() {
   const [showAdvancedVoiceFields, setShowAdvancedVoiceFields] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Broadcast & Fast Assignment (Phase 2 & 3)
-  const [broadcastData, setBroadcastData] = useState<{
-    title: string;
-    description: string;
-    priority: string;
-    broadcast_mode: "individual" | "shared" | "announcement";
-    recipients: EmployeeOption[];
-    accountable_id: string;
-    deadline_type: "duration" | "fixed_datetime";
-    target_duration_minutes: number;
-    due_date: string;
-    notify_telegram: boolean;
-  }>({
-    title: "",
-    description: "",
-    priority: "Medium",
-    broadcast_mode: "individual",
-    recipients: [],
-    accountable_id: "",
-    deadline_type: "duration",
-    target_duration_minutes: 4320,
-    due_date: "",
-    notify_telegram: true,
-  });
-  const [broadcastLoading, setBroadcastLoading] = useState(false);
-  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  // Broadcast & Fast Assignment initial mode (clean modular form)
+  const [broadcastInitialMode, setBroadcastInitialMode] = useState<"individual" | "shared" | "announcement">("individual");
   const [detailModal, setDetailModal] = useState(false);
   const [selectedTask, setSelectedTask] = useState<TaskDetail | null>(null);
   const [newComment, setNewComment] = useState("");
@@ -303,13 +292,13 @@ export default function TasksPage() {
       case "broadcast":
         setEditingTask(null);
         setCreateMode("broadcast");
-        setBroadcastData((prev) => ({ ...prev, broadcast_mode: "individual" }));
+        setBroadcastInitialMode("individual");
         setCreateModal(true);
         break;
       case "announcement":
         setEditingTask(null);
         setCreateMode("broadcast");
-        setBroadcastData((prev) => ({ ...prev, broadcast_mode: "announcement" }));
+        setBroadcastInitialMode("announcement");
         setCreateModal(true);
         break;
       case "template":
@@ -528,6 +517,13 @@ export default function TasksPage() {
         return;
       }
 
+      const rawDue = formData.due_date ? formData.due_date.trim() : "";
+      const hasDueTime = rawDue.includes("T") || rawDue.includes(":");
+      const normalizedDueDate = rawDue ? rawDue.split("T")[0].split(" ")[0] : null;
+      const normalizedStartDate = formData.start_date
+        ? formData.start_date.trim().split("T")[0].split(" ")[0]
+        : null;
+
       const payload = {
         company_id: currentCompany?.id || undefined,
         title: finalTitle,
@@ -535,8 +531,10 @@ export default function TasksPage() {
         assigned_to_id: formData.assigned_to_id || null,
         priority: formData.priority,
         status: formData.status,
-        start_date: formData.start_date || null,
-        due_date: formData.due_date || null,
+        start_date: normalizedStartDate,
+        due_date: normalizedDueDate,
+        deadline_type: hasDueTime ? "fixed_datetime" : undefined,
+        deadline_at: hasDueTime ? rawDue : undefined,
         related_asset_id: formData.related_asset_id || null,
         notes: formData.notes?.trim() || null,
         attachments: pendingAttachments.length > 0 ? pendingAttachments : (editingTask?.attachments || null),
@@ -595,60 +593,6 @@ export default function TasksPage() {
       toast.error(msg);
     } finally {
       setCreateLoading(false);
-    }
-  };
-
-  const handleBroadcastSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (broadcastData.recipients.length === 0) {
-      setBroadcastError("يرجى اختيار موظف واحد على الأقل في قائمة المستلمين");
-      return;
-    }
-    if (!broadcastData.title.trim()) {
-      setBroadcastError("يرجى كتابة عنوان المهمة أو التعميم");
-      return;
-    }
-    setBroadcastLoading(true);
-    setBroadcastError(null);
-    try {
-      const payload = {
-        title: broadcastData.title.trim(),
-        description: broadcastData.description.trim() || undefined,
-        priority: broadcastData.priority,
-        broadcast_mode: broadcastData.broadcast_mode,
-        recipient_ids: broadcastData.recipients.map((r) => r.id),
-        accountable_id: broadcastData.broadcast_mode === "shared" ? (broadcastData.accountable_id || broadcastData.recipients[0]?.id) : undefined,
-        deadline_type: broadcastData.deadline_type,
-        target_duration_minutes: broadcastData.target_duration_minutes,
-        due_date: broadcastData.due_date || undefined,
-        notify_telegram: broadcastData.notify_telegram,
-      };
-      const res = await api.post<{ broadcast_group_id: string; mode: string }>("/tasks/broadcast", payload);
-      const msg = res.message || "تم تنفيذ البث وتوزيع المهام بنجاح!";
-      setToastMessage(msg);
-      toast.success(msg);
-      setTimeout(() => setToastMessage(null), 6000);
-      setCreateModal(false);
-      setBroadcastData({
-        title: "",
-        description: "",
-        priority: "Medium",
-        broadcast_mode: "individual",
-        recipients: [],
-        accountable_id: "",
-        deadline_type: "duration",
-        target_duration_minutes: 4320,
-        due_date: "",
-        notify_telegram: true,
-      });
-      setPage(1);
-      loadTasks();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "فشل تنفيذ البث";
-      setBroadcastError(msg);
-      toast.error(msg);
-    } finally {
-      setBroadcastLoading(false);
     }
   };
 
@@ -1142,7 +1086,7 @@ export default function TasksPage() {
               onClick={() => {
                 setEditingTask(null);
                 setCreateMode("broadcast");
-                setBroadcastData((prev) => ({ ...prev, broadcast_mode: "individual" }));
+                setBroadcastInitialMode("individual");
                 setCreateModal(true);
               }}
               className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-bold rounded-xl border border-primary/20 bg-primary/10 dark:bg-primary/15 text-primary hover:bg-primary/20 transition-colors shadow-2xs cursor-pointer"
@@ -1299,12 +1243,13 @@ export default function TasksPage() {
               </label>
               <select
                 value={sortBy}
-                onChange={(e) => { setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc"); setPage(1); }}
+                onChange={(e) => { setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc" | "priority_desc"); setPage(1); }}
                 className="w-full bg-[var(--surface-2)] dark:bg-slate-800 border border-[var(--border)] dark:border-slate-700 p-3 text-xs rounded-xl outline-none focus:border-[#2563EB] text-[var(--text)] dark:text-slate-100"
               >
-                <option value="created_desc">الأحدث أولاً</option>
-                <option value="due_asc">الأقرب موعداً</option>
-                <option value="updated_desc">آخر تحديث</option>
+                <option value="updated_desc">آخر تحديث (الطابع الزمني)</option>
+                <option value="priority_desc">الأكثر إلحاحاً (الأولوية + التحديث)</option>
+                <option value="created_desc">الأحدث إنشاءً</option>
+                <option value="due_asc">الأقرب موعد استحقاق</option>
               </select>
             </div>
 
@@ -1328,7 +1273,6 @@ export default function TasksPage() {
             inProgressCount={inProgressCount}
             completedCount={completedCount}
             overdueCount={overdueCount}
-            completionRate={72}
             activeFilter={statusFilter || (overdueOnly ? "overdue" : "all")}
             onFilterClick={(filterKey) => {
               if (filterKey === "all") {
@@ -1388,30 +1332,34 @@ export default function TasksPage() {
                 <CalendarDays size={15} />
                 <span>تقويم</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setActiveViewMode("timeline")}
-                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                  activeViewMode === "timeline"
-                    ? "bg-primary text-primary-foreground shadow-xs"
-                    : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
-                }`}
-              >
-                <GanttChartSquare size={15} />
-                <span>مخططات</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveViewMode("workload")}
-                className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                  activeViewMode === "workload"
-                    ? "bg-primary text-primary-foreground shadow-xs"
-                    : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
-                }`}
-              >
-                <UsersIcon size={15} />
-                <span>أحمال العمل</span>
-              </button>
+              {isTasksManager && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveViewMode("timeline")}
+                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                      activeViewMode === "timeline"
+                        ? "bg-primary text-primary-foreground shadow-xs"
+                        : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    <GanttChartSquare size={15} />
+                    <span>مخططات</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveViewMode("workload")}
+                    className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                      activeViewMode === "workload"
+                        ? "bg-primary text-primary-foreground shadow-xs"
+                        : "text-[var(--text-2)] dark:text-slate-300 hover:bg-[var(--surface-2)] dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    <UsersIcon size={15} />
+                    <span>أحمال العمل</span>
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Scope Tabs on Right (in RTL) */}
@@ -1478,31 +1426,8 @@ export default function TasksPage() {
               />
             </div>
 
-            {/* Filter Dropdowns */}
+            {/* Filter Dropdowns (Progressive Disclosure: Status visible + Advanced Filters toggle) */}
             <div className="flex flex-wrap items-center gap-2 text-xs">
-              {/* الموظف */}
-              <select
-                value={filterAssigneeId}
-                onChange={(e) => setFilterAssigneeId(e.target.value)}
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">الموظف (الكل)</option>
-                {filterEmployees.map((emp) => (
-                  <option key={emp.id} value={emp.id}>{emp.full_name}</option>
-                ))}
-              </select>
-
-              {/* الإدارة / القسم */}
-              <select
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">الإدارة / القسم (الكل)</option>
-                <option value="it">تقنية المعلومات</option>
-                <option value="ops">العمليات والتشغيل</option>
-                <option value="hr">الموارد البشرية</option>
-                <option value="finance">المالية</option>
-              </select>
-
               {/* الحالة */}
               <select
                 value={statusFilter}
@@ -1516,29 +1441,79 @@ export default function TasksPage() {
                 <option value="overdue">متأخرة</option>
               </select>
 
-              {/* الأولوية */}
-              <select
-                value={priorityFilter}
-                onChange={(e) => setPriorityFilter(e.target.value)}
-                className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
-              >
-                <option value="">الأولوية (الكل)</option>
-                <option value="Critical">حرج جداً</option>
-                <option value="Urgent">عاجل</option>
-                <option value="High">مرتفع</option>
-                <option value="Medium">متوسط</option>
-                <option value="Low">منخفض</option>
-              </select>
-
-              {/* Reset Filter Button */}
               <button
                 type="button"
-                onClick={resetAllFilters}
-                title="إعادة تعيين الفلاتر"
-                className="h-10 w-10 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 hover:bg-[var(--surface-2)] dark:hover:bg-slate-700 text-[var(--text-2)] dark:text-slate-300 flex items-center justify-center transition cursor-pointer"
+                onClick={() => setShowAdvancedFilters((v) => !v)}
+                className={`h-10 px-3.5 rounded-xl border text-xs font-bold transition cursor-pointer inline-flex items-center gap-1.5 ${
+                  showAdvancedFilters || filterAssigneeId || priorityFilter || sortBy !== "updated_desc"
+                    ? "border-[#187A5A] bg-[#187A5A]/10 text-[#123D32] dark:text-emerald-300"
+                    : "border-[var(--border)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-primary"
+                }`}
               >
-                <Filter size={16} />
+                <Filter size={14} />
+                <span>فلاتر متقدمة</span>
+                {(filterAssigneeId || priorityFilter || sortBy !== "updated_desc") && (
+                  <span className="px-1.5 py-0.5 rounded-md bg-[#123D32] text-white text-[10px]">
+                    {[filterAssigneeId, priorityFilter, sortBy !== "updated_desc" ? "1" : ""].filter(Boolean).length}
+                  </span>
+                )}
               </button>
+
+              {showAdvancedFilters && (
+                <div className="igos-fade-in flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                  {isTasksManager && (
+                    <select
+                      value={filterAssigneeId}
+                      onChange={(e) => setFilterAssigneeId(e.target.value)}
+                      className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+                    >
+                      <option value="">الموظف (الكل)</option>
+                      {filterEmployees.map((emp) => (
+                        <option key={emp.id} value={emp.id}>{emp.full_name}</option>
+                      ))}
+                    </select>
+                  )}
+
+                  {/* الأولوية */}
+                  <select
+                    value={priorityFilter}
+                    onChange={(e) => setPriorityFilter(e.target.value)}
+                    className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+                  >
+                    <option value="">الأولوية (الكل)</option>
+                    <option value="Critical">حرج جداً</option>
+                    <option value="Urgent">عاجل</option>
+                    <option value="High">مرتفع</option>
+                    <option value="Medium">متوسط</option>
+                    <option value="Low">منخفض</option>
+                  </select>
+
+                  {/* معيار الفرز والترتيب */}
+                  <select
+                    value={sortBy}
+                    onChange={(e) => {
+                      setSortBy(e.target.value as "created_desc" | "due_asc" | "updated_desc" | "priority_desc");
+                      setPage(1);
+                    }}
+                    className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 text-[var(--text)] dark:text-slate-200 outline-none focus:border-primary cursor-pointer"
+                  >
+                    <option value="updated_desc">الفرز: آخر تحديث</option>
+                    <option value="priority_desc">الفرز: الأكثر إلحاحاً</option>
+                    <option value="created_desc">الفرز: الأحدث إنشاءً</option>
+                    <option value="due_asc">الفرز: الأقرب موعداً</option>
+                  </select>
+
+                  {/* Reset Filter Button */}
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    title="إعادة تعيين الفلاتر"
+                    className="h-10 px-3 rounded-xl border border-[var(--border)] dark:border-slate-700 bg-[var(--surface-2)] dark:bg-slate-800 hover:border-rose-400 text-[var(--text-2)] dark:text-slate-300 text-xs font-bold transition cursor-pointer"
+                  >
+                    إعادة تعيين
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1608,6 +1583,26 @@ export default function TasksPage() {
                     comments_count: selectedTask.comments?.length || 0,
                     comments: selectedTask.comments,
                     attachments: selectedTask.attachments,
+                    pending_change_request: selectedTask.pending_change_request,
+                  }}
+                  canManage={Boolean(
+                    user?.is_superadmin ||
+                      (user?.roles || []).some((r) =>
+                        [
+                          "Super Admin",
+                          "Group Admin",
+                          "Company Admin",
+                          "IT Manager",
+                          "Department Manager",
+                          "Manager",
+                        ].includes(r)
+                      ) ||
+                      (selectedTask.assigned_by_id && selectedTask.assigned_by_id === user?.id) ||
+                      (selectedTask.reviewer_id && selectedTask.reviewer_id === user?.id)
+                  )}
+                  onRefresh={() => {
+                    void refreshSelectedTask(selectedTask.id);
+                    void loadTasks(true);
                   }}
                   onClose={() => {
                     setSelectedTask(null);
@@ -1932,214 +1927,18 @@ export default function TasksPage() {
           )}
 
           {createMode === "broadcast" && !editingTask ? (
-            <form onSubmit={handleBroadcastSubmit} className="space-y-4">
-              {broadcastError && (
-                <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm flex items-start gap-2">
-                  <span className="font-bold shrink-0">خطأ:</span>
-                  <span className="leading-relaxed">{broadcastError}</span>
-                </div>
-              )}
-
-              {/* Mode Selector */}
-              <div>
-                <label className="block text-xs font-bold text-[var(--text-2)] mb-2">نمط البث والإسناد:</label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setBroadcastData({ ...broadcastData, broadcast_mode: "individual" })}
-                    className={`p-3 rounded-xl border text-right transition cursor-pointer ${
-                      broadcastData.broadcast_mode === "individual"
-                        ? "border-[#2563EB] bg-[#2563EB]/5 text-[#1D4ED8] ring-1 ring-[#2563EB]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <div className="font-bold text-xs mb-0.5">فردي متعدد (Individual)</div>
-                    <div className="text-[11px] text-[var(--text-3)]">إنشاء مهمة مستقلة لكل موظف مع منع التكرار</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBroadcastData({ ...broadcastData, broadcast_mode: "shared" })}
-                    className={`p-3 rounded-xl border text-right transition cursor-pointer ${
-                      broadcastData.broadcast_mode === "shared"
-                        ? "border-[#2563EB] bg-[#2563EB]/5 text-[#1D4ED8] ring-1 ring-[#2563EB]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <div className="font-bold text-xs mb-0.5">مهمة مشتركة (Shared RACI)</div>
-                    <div className="text-[11px] text-[var(--text-3)]">مهمة واحدة بفريق عمل ومسؤول أول محدد</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBroadcastData({ ...broadcastData, broadcast_mode: "announcement" })}
-                    className={`p-3 rounded-xl border text-right transition cursor-pointer ${
-                      broadcastData.broadcast_mode === "announcement"
-                        ? "border-[#2563EB] bg-[#2563EB]/5 text-[#1D4ED8] ring-1 ring-[#2563EB]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
-                    }`}
-                  >
-                    <div className="font-bold text-xs mb-0.5">تعميم إداري (Announcement)</div>
-                    <div className="text-[11px] text-[var(--text-3)]">إشعار فوري عاجل دون إنشاء مهمة عمل</div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Title & Description */}
-              <div>
-                <label className="block text-xs font-bold text-[var(--text-2)] mb-1">
-                  {broadcastData.broadcast_mode === "announcement" ? "عنوان التعميم الإداري *" : "عنوان المهمة الجماعية *"}
-                </label>
-                <input
-                  type="text"
-                  value={broadcastData.title}
-                  onChange={(e) => setBroadcastData({ ...broadcastData, title: e.target.value })}
-                  placeholder={broadcastData.broadcast_mode === "announcement" ? "مثال: تعميم بخصوص تحديث سياسات الأمن السيبراني" : "مثال: فحص وتحديث أجهزة قسم العمليات"}
-                  required
-                  className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-[var(--text-2)] mb-1">تفاصيل التوجيه / الوصف:</label>
-                <textarea
-                  value={broadcastData.description}
-                  onChange={(e) => setBroadcastData({ ...broadcastData, description: e.target.value })}
-                  rows={3}
-                  placeholder="اكتب التوجيهات الفنية أو تفاصيل الإسناد هنا..."
-                  className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                />
-              </div>
-
-              {/* Recipient Picker */}
-              <div className="space-y-2">
-                <label className="block text-xs font-bold text-[var(--text-2)]">
-                  إضافة مستلمين ({broadcastData.recipients.length} محدد):
-                </label>
-                <EmployeeCombobox
-                  value=""
-                  onChange={(emp) => {
-                    if (emp && !broadcastData.recipients.some((r) => r.id === emp.id)) {
-                      setBroadcastData({
-                        ...broadcastData,
-                        recipients: [...broadcastData.recipients, emp],
-                      });
-                    }
-                  }}
-                />
-
-                {/* Selected Recipient Badges */}
-                {broadcastData.recipients.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 p-2 bg-[var(--surface-2)] rounded-lg border border-[var(--border)] max-h-36 overflow-y-auto">
-                    {broadcastData.recipients.map((emp) => (
-                      <span
-                        key={emp.id}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 bg-[var(--surface)] border border-[var(--border)] rounded-full text-xs font-medium text-[var(--text)] shadow-2xs"
-                      >
-                        <span>{emp.full_name}</span>
-                        {emp.is_telegram_linked && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block" />}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setBroadcastData({
-                              ...broadcastData,
-                              recipients: broadcastData.recipients.filter((r) => r.id !== emp.id),
-                            })
-                          }
-                          className="text-[var(--text-3)] hover:text-rose-600 font-bold ml-0.5 cursor-pointer"
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* For Shared mode: Pick Accountable Owner */}
-              {broadcastData.broadcast_mode === "shared" && broadcastData.recipients.length > 0 && (
-                <div>
-                  <label className="block text-xs font-bold text-[var(--text-2)] mb-1">المسؤول الأول المعتمد (Accountable Owner):</label>
-                  <select
-                    value={broadcastData.accountable_id || broadcastData.recipients[0]?.id}
-                    onChange={(e) => setBroadcastData({ ...broadcastData, accountable_id: e.target.value })}
-                    className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                  >
-                    {broadcastData.recipients.map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.full_name} ({r.job_title || "فني"})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {/* Priority & Deadline Policies */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-[var(--text-2)] mb-1">مستوى الأولوية:</label>
-                  <select
-                    value={broadcastData.priority}
-                    onChange={(e) => {
-                      const p = e.target.value;
-                      const durMap: Record<string, number> = { Critical: 60, Urgent: 240, High: 1440, Medium: 4320, Low: 10080 };
-                      setBroadcastData({
-                        ...broadcastData,
-                        priority: p,
-                        target_duration_minutes: durMap[p] || 4320,
-                      });
-                    }}
-                    className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                  >
-                    <option value="Critical">طارئ (مستهدف: ساعة واحدة)</option>
-                    <option value="Urgent">عاجل (مستهدف: 4 ساعات)</option>
-                    <option value="High">مرتفع (مستهدف: 24 ساعة)</option>
-                    <option value="Medium">متوسط (مستهدف: 3 أيام)</option>
-                    <option value="Low">منخفض (مستهدف: 7 أيام)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-[var(--text-2)] mb-1">المدة المستهدفة للإنجاز (دقيقة):</label>
-                  <input
-                    type="number"
-                    value={broadcastData.target_duration_minutes}
-                    onChange={(e) => setBroadcastData({ ...broadcastData, target_duration_minutes: Number(e.target.value) })}
-                    className="w-full px-3 py-2 text-sm border border-[var(--border)] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#2563EB]"
-                  />
-                </div>
-              </div>
-
-              {/* Telegram Notification */}
-              <label className="flex items-center gap-2 p-3 bg-[var(--surface-2)] rounded-lg border border-[var(--border)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={broadcastData.notify_telegram}
-                  onChange={(e) => setBroadcastData({ ...broadcastData, notify_telegram: e.target.checked })}
-                  className="rounded text-[#2563EB] focus:ring-[#2563EB]"
-                />
-                <span className="text-xs font-medium text-[var(--text-2)]">
-                  إرسال إشعار فوري عبر Telegram لكافة الموظفين المرتبطين
-                </span>
-              </label>
-
-              {/* Actions */}
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-[var(--border)]">
-                <button
-                  type="button"
-                  onClick={() => setCreateModal(false)}
-                  className="px-4 py-2 text-sm font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] rounded-lg cursor-pointer"
-                >
-                  إلغاء
-                </button>
-                <button
-                  type="submit"
-                  disabled={broadcastLoading || broadcastData.recipients.length === 0}
-                  className="px-5 py-2 text-sm font-bold text-white bg-[#1D4ED8] hover:bg-[#2563EB] disabled:opacity-50 rounded-lg shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
-                >
-                  {broadcastLoading && <span className="animate-spin w-4 h-4 border-2 border-white border-t-transparent rounded-full" />}
-                  {broadcastLoading ? "جاري تنفيذ البث..." : `تنفيذ البث (${broadcastData.recipients.length} مستلم)`}
-                </button>
-              </div>
-            </form>
+            <BroadcastAssignmentForm
+              companyId={currentCompany?.id}
+              initialMode={broadcastInitialMode}
+              onCancel={() => setCreateModal(false)}
+              onSuccess={(msg) => {
+                setToastMessage(msg);
+                setTimeout(() => setToastMessage(null), 6000);
+                setCreateModal(false);
+                setPage(1);
+                loadTasks();
+              }}
+            />
           ) : (
             <form onSubmit={handleCreateTask} className="space-y-4">
               {createError && (

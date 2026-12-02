@@ -40,12 +40,14 @@ def get_dashboard_data(
     db: Session = Depends(get_db),
 ):
     from app.api.v1.endpoints.workspace import authorize_company, workspace_permissions
+    from app.core.scope import resolve_scope_context
     from app.services import enterprise_service
     from sqlalchemy import or_
     from app.models.enterprise import EmployeeBranchAssignment
 
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
     authorize_company(db, current_user, target_cid)
+    ctx = resolve_scope_context(db, current_user, target_cid)
     enterprise_service.ensure_canonical_five_branches(db, target_cid)
     selected_branches = enterprise_service.parse_branch_ids_filter(db, target_cid, branch_id, branch_ids)
     today = date.today()
@@ -296,7 +298,7 @@ def get_dashboard_data(
         "infrastructure_devices": infra_devices,
         "active_subscriptions": active_subs,
         "upcoming_renewals": upcoming_renewals,
-        "monthly_subscription_cost": round(monthly_cost, 2),
+        "monthly_subscription_cost": round(monthly_cost, 2) if ctx.can_view_costs else None,
         "open_tasks": open_tasks,
         "overdue_tasks": overdue_tasks,
         "total_tickets": total_tickets,

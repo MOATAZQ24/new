@@ -16,6 +16,7 @@ import { StatusBadge } from "@/components/ui/Badge";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { TableSkeleton } from "@/components/ui/TableSkeleton";
 import { EnterpriseBarChart, EnterpriseDonutChart } from "@/components/ui/EnterpriseCharts";
+import { FinancialPrivacyToggle, SensitiveAmount } from "@/components/ui/SensitiveAmount";
 import { api, exportReportDownload } from "@/lib/api";
 import { useDebouncedValue } from "@/lib/useDebouncedValue";
 import { useAuth } from "@/context/AuthContext";
@@ -97,6 +98,7 @@ export default function SubscriptionsPage() {
   const debouncedSearch = useDebouncedValue(search, 220);
   const [showAddModal, setShowAddModal] = useState(false);
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
+  const [showFinancials, setShowFinancials] = useState(false);
 
   // Seat Allocation Modal state
   const [activeSub, setActiveSub] = useState<SubscriptionItem | null>(null);
@@ -303,6 +305,13 @@ export default function SubscriptionsPage() {
               </p>
             </div>
           </div>
+
+          {canViewFinancials && (
+            <FinancialPrivacyToggle
+              revealed={showFinancials}
+              onToggle={() => setShowFinancials((prev) => !prev)}
+            />
+          )}
         </div>
 
         {/* Row 1: 6 Harmonized KPIs */}
@@ -370,7 +379,15 @@ export default function SubscriptionsPage() {
           <div className="rounded-2xl bg-[var(--surface)] border border-[var(--border)] shadow-xs p-3.5 flex items-center justify-between gap-2">
             <div>
               <div className="text-lg font-black font-mono text-[#1D4ED8]">
-                {(summary?.total_monthly_cost ?? 0).toLocaleString("en-US")} ر.س
+                {canViewFinancials ? (
+                  <SensitiveAmount
+                    amount={summary?.total_monthly_cost ?? 0}
+                    currency="ر.س"
+                    revealed={showFinancials}
+                  />
+                ) : (
+                  <span>—</span>
+                )}
               </div>
               <div className="text-[11px] font-bold text-[var(--text-2)] mt-0.5">التكلفة الشهرية</div>
             </div>
@@ -489,9 +506,17 @@ export default function SubscriptionsPage() {
                   </div>
                   <div className="py-2 flex items-center justify-between">
                     <span className="text-[var(--text-3)] font-semibold">التكلفة والدورة</span>
-                    <span className="font-mono font-bold text-[var(--text)]" dir="ltr">
-                      {inspectedSub.price.toLocaleString("en-US")} {inspectedSub.currency} / {inspectedSub.billing_cycle}
-                    </span>
+                    {canViewFinancials ? (
+                      <SensitiveAmount
+                        amount={inspectedSub.price}
+                        currency={inspectedSub.currency}
+                        suffix={`/ ${inspectedSub.billing_cycle}`}
+                        revealed={showFinancials}
+                        className="font-bold text-[var(--text)]"
+                      />
+                    ) : (
+                      <span className="text-[var(--text-3)]">مخفي حسب الصلاحية</span>
+                    )}
                   </div>
                 </div>
 

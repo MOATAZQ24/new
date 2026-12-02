@@ -10,9 +10,10 @@ import base64
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
+from app.core.scope import apply_scope_filter, assert_record_scope, resolve_scope_context
 from app.core.security import get_current_user, get_user_company_id, require_role, resolve_company_scope, validate_company_fk
 from app.core.response import success_response, paginate
 from app.models.asset import TechnicalAsset, AssetCustody
@@ -95,9 +96,10 @@ def list_assets(
     from app.api.v1.endpoints.workspace import authorize_company
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
     authorize_company(db, current_user, target_cid)
+    ctx = resolve_scope_context(db, current_user, target_cid)
     enterprise_service.ensure_canonical_five_branches(db, target_cid)
     parsed_branches = enterprise_service.parse_branch_ids_filter(db, target_cid, branch_id, branch_ids)
-    query = db.query(TechnicalAsset).filter(TechnicalAsset.company_id == target_cid)
+    query = apply_scope_filter(db.query(TechnicalAsset), TechnicalAsset, ctx)
 
     page_val = page if isinstance(page, int) else 1
     per_page_val = per_page if isinstance(per_page, int) else 20
@@ -129,7 +131,12 @@ def list_assets(
         query = query.outerjoin(Employee, TechnicalAsset.assigned_employee_id == Employee.id)
         ordering = Employee.full_name.asc()
     assets = (
-        query.order_by(ordering, TechnicalAsset.id)
+        query.options(
+            joinedload(TechnicalAsset.assigned_employee),
+            joinedload(TechnicalAsset.branch),
+            joinedload(TechnicalAsset.department),
+        )
+        .order_by(ordering, TechnicalAsset.id)
         .offset((page_val - 1) * per_page_val)
         .limit(per_page_val)
         .all()
@@ -264,13 +271,14 @@ def get_asset(
     if not current_user.is_superadmin and asset.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى هذا الأصل")
 
-    # Fetch custody history
-    custodies = (
-        db.query(AssetCustody)
-        .filter(AssetCustody.asset_id == asset.id)
-        .order_by(AssetCustody.assignment_date.desc())
-        .all()
-    )
+    ctx = resolve_scope_context(db, current_user, asset.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, asset, ctx, "ليس لديك صلاحية الوصول إلى هذا الأصل")
+
+    # Fetch custody history (scoped so non-tenant users only see custody entries within their scope)
+    custody_q = db.query(AssetCustody).filter(AssetCustody.asset_id == asset.id)
+    if not ctx.is_tenant_scope:
+        custody_q = custody_q.filter(AssetCustody.employee_id.in_(ctx.visible_employee_ids))
+    custodies = custody_q.order_by(AssetCustody.assignment_date.desc()).all()
     custody_history = []
     for c in custodies:
         custody_history.append({

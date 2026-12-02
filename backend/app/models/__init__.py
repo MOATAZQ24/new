@@ -14,6 +14,7 @@ from app.models.infrastructure import ITInfrastructure
 from app.models.subscription import ThirdPartySubscription, EmployeeSubscription
 from app.models.maintenance import MaintenanceRecord
 from app.models.task import Task, TaskComment, TaskParticipant
+from app.models.operational_request import OperationalRequest
 from app.models.ticket import (
     HelpDeskTicket,
     TicketComment,

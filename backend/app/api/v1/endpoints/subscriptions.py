@@ -12,6 +12,13 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
+from app.core.scope import (
+    apply_scope_filter,
+    assert_record_scope,
+    resolve_scope_context,
+    sanitize_subscription_dict,
+    sanitize_subscription_summary_dict,
+)
 from app.core.security import get_current_user, get_user_company_id, require_role, resolve_company_scope, validate_company_fk
 from app.core.response import success_response, paginate
 from app.models.company import Branch
@@ -40,15 +47,16 @@ def list_subscriptions(
     db: Session = Depends(get_db),
 ):
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    ctx = resolve_scope_context(db, current_user, target_cid)
     selected_branches = enterprise_service.parse_branch_ids_filter(db, target_cid, branch_id, branch_ids)
-    query = (
-        db.query(ThirdPartySubscription)
-        .options(
+    query = apply_scope_filter(
+        db.query(ThirdPartySubscription).options(
             joinedload(ThirdPartySubscription.branch),
             joinedload(ThirdPartySubscription.assigned_owner),
             joinedload(ThirdPartySubscription.payment_responsible),
-        )
-        .filter(ThirdPartySubscription.company_id == target_cid)
+        ),
+        ThirdPartySubscription,
+        ctx,
     )
 
     if selected_branches:
@@ -112,7 +120,7 @@ def list_subscriptions(
             elif days_to_renewal <= 30:
                 calc_status = "Expiring Soon"
 
-        data.append({
+        data.append(sanitize_subscription_dict({
             "id": str(sub.id),
             "company_id": str(sub.company_id),
             "branch_id": str(sub.branch_id) if getattr(sub, "branch_id", None) else None,
@@ -139,7 +147,7 @@ def list_subscriptions(
             "days_to_renewal": days_to_renewal,
             "notes": sub.notes,
             "created_at": sub.created_at,
-        })
+        }, ctx))
 
     pagination = paginate(total=total, page=page, per_page=per_page)
     return success_response(data=data, pagination=pagination)
@@ -156,8 +164,9 @@ def get_cost_summary(
 ):
     """Calculate monthly and annual costs, active/expired counts, seat usage, and type/renewal breakdowns."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    ctx = resolve_scope_context(db, current_user, target_cid)
     selected_branches = enterprise_service.parse_branch_ids_filter(db, target_cid, branch_id, branch_ids)
-    q = db.query(ThirdPartySubscription).filter(ThirdPartySubscription.company_id == target_cid)
+    q = apply_scope_filter(db.query(ThirdPartySubscription), ThirdPartySubscription, ctx)
     if selected_branches:
         q = q.filter(or_(ThirdPartySubscription.branch_id.in_(selected_branches), ThirdPartySubscription.branch_id.is_(None)))
     subs = q.all()
@@ -214,7 +223,7 @@ def get_cost_summary(
         or 0
     )
 
-    data = {
+    data = sanitize_subscription_summary_dict({
         "total_subscriptions_count": len(subs),
         "total_monthly_cost": round(total_monthly, 2),
         "total_annual_cost": round(total_annual, 2),
@@ -225,7 +234,7 @@ def get_cost_summary(
         "total_allocated_seats": allocated_total,
         "by_type": by_type,
         "upcoming_by_month": dict(sorted(upcoming_by_month.items())[:6]),
-    }
+    }, ctx)
     return success_response(data=data)
 
 
@@ -293,10 +302,13 @@ def get_subscription(
     if not current_user.is_superadmin and sub.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذا الاشتراك")
 
+    ctx = resolve_scope_context(db, current_user, sub.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, sub, ctx, "ليس لديك صلاحية الوصول لهذا الاشتراك")
+
     today = date.today()
     days_to_renewal = (sub.renewal_date - today).days if sub.renewal_date else None
 
-    data = {
+    data = sanitize_subscription_dict({
         "id": str(sub.id),
         "company_id": str(sub.company_id),
         "service_name": sub.service_name,
@@ -319,7 +331,7 @@ def get_subscription(
         "days_to_renewal": days_to_renewal,
         "notes": sub.notes,
         "created_at": sub.created_at,
-    }
+    }, ctx)
     return success_response(data=data)
 
 
@@ -408,16 +420,20 @@ def list_subscription_employees(
     if not current_user.is_superadmin and sub.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذا الاشتراك")
 
-    rows = (
+    ctx = resolve_scope_context(db, current_user, sub.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, sub, ctx, "ليس لديك صلاحية الوصول لهذا الاشتراك")
+
+    seats_q = (
         db.query(EmployeeSubscription)
         .options(joinedload(EmployeeSubscription.employee))
         .filter(
             EmployeeSubscription.subscription_id == sub.id,
             EmployeeSubscription.status == "Active",
         )
-        .order_by(EmployeeSubscription.allocated_at.desc())
-        .all()
     )
+    if not ctx.is_tenant_scope:
+        seats_q = seats_q.filter(EmployeeSubscription.employee_id.in_(ctx.visible_employee_ids))
+    rows = seats_q.order_by(EmployeeSubscription.allocated_at.desc()).all()
     return success_response(
         data={
             "subscription_id": str(sub.id),

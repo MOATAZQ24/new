@@ -128,3 +128,36 @@ def decode_cursor(cursor: str) -> Tuple[Optional[datetime], uuid.UUID]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid pagination cursor.",
         )
+
+
+def apply_created_desc_cursor(query: Any, model_cls: Any, c_ts: Optional[datetime], c_id: uuid.UUID) -> Any:
+    """Apply strict (created_at, id) descending keyset pagination across PostgreSQL and SQLite.
+
+    Handles SQLite mixed 19-char ('YYYY-MM-DD HH:MM:SS') and 26-char ('YYYY-MM-DD HH:MM:SS.ffffff')
+    timestamp strings so the cursor boundary row is never re-emitted on the next page.
+    """
+    from sqlalchemy import and_, func, or_
+
+    if c_ts is None:
+        return query.filter(model_cls.id != c_id)
+
+    bind = getattr(query, "session", None) and query.session.get_bind()
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect_name == "sqlite":
+        c_ts_norm = c_ts.strftime("%Y-%m-%d %H:%M:%S.") + f"{c_ts.microsecond:06d}"[:3]
+        col_norm = func.strftime("%Y-%m-%d %H:%M:%f", model_cls.created_at)
+        return query.filter(
+            model_cls.id != c_id,
+            or_(
+                col_norm < c_ts_norm,
+                and_(col_norm == c_ts_norm, model_cls.id < c_id),
+            ),
+        )
+
+    return query.filter(
+        model_cls.id != c_id,
+        or_(
+            model_cls.created_at < c_ts,
+            and_(model_cls.created_at == c_ts, model_cls.id < c_id),
+        ),
+    )

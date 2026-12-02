@@ -44,8 +44,16 @@ class TicketBase(BaseModel):
 class TicketCreate(TicketBase):
     company_id: Optional[uuid.UUID] = None
     branch_id: Optional[uuid.UUID] = None
+    department_id: Optional[uuid.UUID] = None
     requester_id: Optional[uuid.UUID] = None
     related_asset_id: Optional[uuid.UUID] = None
+    related_service: Optional[str] = None
+    previous_ticket_id: Optional[uuid.UUID] = None
+    source_channel: Optional[str] = "Portal"  # Portal, Email, Phone, WalkIn, Telegram, Monitoring, ManagementAssignment, Other
+    requester_verified: bool = False
+    is_emergency: bool = False
+    emergency_justification: Optional[str] = None
+    pre_ticket_actions: Optional[str] = None
     attachments: Optional[Any] = None
     problem_id: Optional[uuid.UUID] = None
     catalog_item_id: Optional[uuid.UUID] = None

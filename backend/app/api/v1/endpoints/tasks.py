@@ -14,12 +14,20 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.database import get_db
+from app.core.scope import (
+    apply_scope_filter,
+    assert_can_assign_to_employee,
+    assert_record_scope,
+    assert_task_file_scope,
+    resolve_scope_context,
+)
 from app.core.rbac import (
     GranularPermission,
     has_granular_permission,
     require_granular_permission,
 )
 from app.core.security import get_current_user, get_user_company_id, require_role, get_user_roles, resolve_company_scope, validate_company_fk
+from app.core.upload_security import verify_attachment_content, verify_audio_content
 from app.core.response import success_response, paginate
 from app.models.company import Branch
 from app.models.enterprise import Project
@@ -41,6 +49,9 @@ from app.schemas.task import (
     TaskBlockRequest,
     TaskSubmitReviewRequest,
     TaskReviewRequest,
+    TaskChangeRequestCreate,
+    TaskChangeRequestDecision,
+    TaskObjectionDecision,
     TaskBroadcastCreate,
     TaskParticipantResponse,
     TaskRouteAttachmentsRequest,
@@ -60,6 +71,7 @@ from app.services.assignment import (
 )
 from app.services.audit_service import log_audit
 from app.services.idempotency_service import (
+    apply_created_desc_cursor,
     decode_cursor,
     encode_cursor,
     extract_idempotency_key,
@@ -71,6 +83,7 @@ from app.services.sla_service import apply_sla_to_task
 from app.services.telegram_service import enqueue_task_notification
 from app.services import task_service
 from app.services.task_assignment import search_assignees, validate_assignee, eligible_expression
+from app.services.broadcast_targets import resolve_broadcast_recipients
 from app.services import task_workflow as wf
 from app.services.work_management_defaults import ensure_workflow_transitions
 from sqlalchemy import func, and_, or_
@@ -162,6 +175,8 @@ async def upload_task_attachment(
                 detail="نوع الملف غير مدعوم. الأنواع المسموحة: الصور (PNG, JPG, WEBP, GIF) والمستندات (PDF, Word, Excel, CSV, TXT, ZIP)."
             )
 
+    verify_attachment_content(ext, content)
+
     file_id = f"att_{uuid.uuid4().hex}{ext}"
     company_folder = os.path.join(ATTACHMENT_UPLOAD_DIR, str(active_cid))
     os.makedirs(company_folder, exist_ok=True)
@@ -196,8 +211,9 @@ def get_task_attachment(
     filename: str,
     current_user: User = Depends(get_current_user),
     active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
 ):
-    """Serve an uploaded task attachment or image with company-level isolation."""
+    """Serve an uploaded task attachment or image with company-level isolation and scope verification."""
     clean_filename = os.path.basename(filename)
     if not re.match(r"^att_[a-fA-F0-9]+\.[a-z0-9]+$", clean_filename):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="اسم المرفق غير صالح")
@@ -215,6 +231,9 @@ def get_task_attachment(
 
     if not found or not os.path.isfile(target_path):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="الملف المرفق غير موجود")
+
+    ctx = resolve_scope_context(db, current_user, active_cid)
+    assert_task_file_scope(db, clean_filename, ctx, is_voice=False)
 
     _, ext = os.path.splitext(clean_filename.lower())
     media_type = ALLOWED_ATTACHMENT_EXTS.get(ext, "application/octet-stream")
@@ -260,6 +279,8 @@ async def upload_task_voice_note(
         ext = ".wav"
     elif "mp3" in content_type or "mpeg" in content_type:
         ext = ".mp3"
+
+    verify_audio_content(ext, content)
 
     file_id = f"voice_{uuid.uuid4().hex}{ext}"
     company_folder = os.path.join(VOICE_UPLOAD_DIR, str(active_cid))
@@ -331,6 +352,9 @@ def get_task_voice_note(
             if not task or task.company_id != active_cid:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="ليس لديك صلاحية الوصول لهذا التسجيل الصوتي")
 
+    ctx = resolve_scope_context(db, current_user, active_cid)
+    assert_task_file_scope(db, clean_filename, ctx, is_voice=True)
+
     media_type = "audio/webm"
     if clean_filename.endswith(".m4a") or clean_filename.endswith(".mp4"):
         media_type = "audio/mp4"
@@ -356,11 +380,16 @@ def list_task_assignees(
     search: str = Query('', max_length=160),
     selected_id: Optional[uuid.UUID] = None,
     limit: int = Query(15, ge=1, le=30),
-    current_user: User = Depends(require_role(['Super Admin', 'Company Admin', 'IT Manager', 'IT Technician'])),
+    current_user: User = Depends(get_current_user),
     active_cid: uuid.UUID = Depends(get_user_company_id),
     db: Session = Depends(get_db),
 ):
+    ctx = resolve_scope_context(db, current_user, active_cid)
+    if ctx.is_self_scope and not ctx.is_it_staff:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="ليس لديك صلاحية إسناد المهام لموظفين آخرين")
     employees = search_assignees(db, active_cid, search, selected_id, limit)
+    if not ctx.is_tenant_scope:
+        employees = [emp for emp in employees if emp.id in ctx.visible_employee_ids]
     ids = [employee.id for employee in employees]
     links = {link.employee_id: link for link in db.query(TelegramUserLink).filter(
         TelegramUserLink.company_id == active_cid, TelegramUserLink.employee_id.in_(ids)).all()} if ids else {}
@@ -383,10 +412,13 @@ def _filtered_task_query(
     db: Session, current_user: User, target_cid, *, branch_id=None, project_id=None, assigned_to_id=None, filter_mode=None,
     priority=None, search=None, created_by_id=None, due_from=None, due_to=None,
 ):
-    """Single definition of the tenant-scoped task filters, shared by the list and the KPI summary."""
-    query = db.query(Task).filter(Task.company_id == target_cid)
-    if filter_mode == "my" and current_user.employee_id:
-        query = query.filter(Task.assigned_to_id == current_user.employee_id)
+    """Single definition of the tenant-scoped and data-derived {self, team, tenant} task filters."""
+    ctx = resolve_scope_context(db, current_user, target_cid)
+    query = apply_scope_filter(db.query(Task), Task, ctx)
+    if filter_mode == "my" and ctx.employee_id:
+        query = query.filter(or_(Task.assigned_to_id == ctx.employee_id, Task.assignee_id == ctx.user_id))
+    elif filter_mode == "team" and ctx.team_employee_ids:
+        query = query.filter(Task.assigned_to_id.in_(ctx.team_employee_ids))
     elif assigned_to_id:
         query = query.filter(Task.assigned_to_id == assigned_to_id)
     if branch_id:
@@ -438,6 +470,9 @@ def list_tasks(
     """status accepts a stage key (new, in_progress, waiting, completed, rejected, cancelled, active, overdue)
     or an exact stored status. Overdue is derived from due_date and is independent of the stored status."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    from app.core.rbac import Action, Module, has_module_permission
+    if not has_module_permission(current_user, Module.TASKS, Action.VIEW, target_cid, db):
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول إلى قسم المهام")
     effective_search = q if (isinstance(q, str) and q.strip()) else search
     query = _filtered_task_query(
         db, current_user, target_cid, branch_id=branch_id, project_id=project_id, assigned_to_id=assigned_to_id, filter_mode=filter_mode,
@@ -476,10 +511,7 @@ def list_tasks(
     sort_key = sort_by.strip().lower() if isinstance(sort_by, str) and sort_by.strip() else "created_desc"
     if cursor and isinstance(cursor, str) and sort_key == "created_desc":
         c_ts, c_id = decode_cursor(cursor)
-        if c_ts is not None:
-            query = query.filter(
-                or_(Task.created_at < c_ts, and_(Task.created_at == c_ts, Task.id < c_id))
-            )
+        query = apply_created_desc_cursor(query, Task, c_ts, c_id)
 
     if sort_key == "due_asc":
         order_clauses = (Task.due_date.is_(None), Task.due_date.asc(), Task.created_at.desc(), Task.id)
@@ -487,6 +519,17 @@ def list_tasks(
         order_clauses = (Task.due_date.is_(None), Task.due_date.desc(), Task.created_at.desc(), Task.id)
     elif sort_key == "updated_desc":
         order_clauses = (Task.updated_at.desc(), Task.created_at.desc(), Task.id)
+    elif sort_key in ("priority_desc", "urgent_first"):
+        from sqlalchemy import case
+        priority_rank = case(
+            (Task.priority == "Critical", 1),
+            (Task.priority == "Urgent", 2),
+            (Task.priority == "High", 3),
+            (Task.priority == "Medium", 4),
+            (Task.priority == "Low", 5),
+            else_=6,
+        )
+        order_clauses = (priority_rank.asc(), Task.updated_at.desc(), Task.created_at.desc(), Task.id)
     else:
         order_clauses = (Task.created_at.desc(), Task.id.desc())
 
@@ -636,11 +679,19 @@ def resolve_task_deadline(priority: str, deadline_type: str = "duration", durati
 @router.post("")
 def create_task(
     payload: TaskCreate,
-    current_user: User = Depends(require_role(["Super Admin", "Company Admin", "IT Manager", "IT Technician"])),
+    current_user: User = Depends(get_current_user),
     active_cid: uuid.UUID = Depends(get_user_company_id),
     db: Session = Depends(get_db),
 ):
     target_cid = resolve_company_scope(current_user, active_cid, payload.company_id)
+    ctx = resolve_scope_context(db, current_user, target_cid)
+    if "Auditor" in ctx.effective_roles and not ctx.is_it_staff:
+        raise HTTPException(status_code=403, detail="حساب المدقق للقراءة فقط ولا يمكنه إنشاء مهام")
+    assert_can_assign_to_employee(
+        ctx,
+        target_employee_id=payload.assigned_to_id,
+        target_user_id=getattr(payload, "assignee_id", None),
+    )
     if payload.assigned_to_id:
         validate_assignee(db, target_cid, payload.assigned_to_id)
     validate_company_fk(db, Branch, payload.branch_id, target_cid, "الفرع")
@@ -704,6 +755,7 @@ def create_task(
         is_broadcast=bool(payload.is_broadcast),
         broadcast_mode=payload.broadcast_mode,
         is_accountable=payload.is_accountable if payload.is_accountable is not None else True,
+        requires_review=payload.requires_review if payload.requires_review is not None else True,
         related_asset_id=payload.related_asset_id,
         related_ticket_id=payload.related_ticket_id,
         project_id=payload.project_id,
@@ -834,6 +886,23 @@ def _validate_and_apply_task_transition(
     req_perm = edge.required_permission or GranularPermission.TASK_TRANSITION
     if not has_granular_permission(actor, req_perm, task.company_id, db):
         raise HTTPException(status_code=403, detail=f"ليس لديك صلاحية ({req_perm}) لنقل حالة المهمة")
+
+    # Enforce Separation of Duties & Managerial Authority on Completion, Cancellation, and Reopening
+    can_mgr = task_service.can_manage_task(actor, task, db)
+    is_self_created = bool(task.assigned_by_id and str(task.assigned_by_id) == str(actor.id))
+    is_assignee = task_service.is_task_assignee(task, actor)
+
+    if target_status in ("Completed", "Approved", "Approved / Completed", "Done"):
+        if not is_self_created and (not can_mgr or (is_assignee and not task_service.is_manager_or_admin(actor, db, task.company_id))):
+            raise HTTPException(
+                status_code=403,
+                detail="لا يمكن اعتماد أو إكمال المهمة ذاتياً. يرجى تقديمها للمراجعة والاعتماد من قبل المدير.",
+            )
+    if (target_status == "Cancelled" or old_status in ("Completed", "Cancelled", "Rejected")) and not (can_mgr or is_self_created):
+        raise HTTPException(
+            status_code=403,
+            detail="إلغاء المهمة أو إعادة فتحها يتطلب صلاحية إدارية.",
+        )
 
     if edge.requires_comment and (not comment or not comment.strip()):
         raise HTTPException(
@@ -1005,6 +1074,8 @@ def get_task(
 
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
 
     comments = (
         db.query(TaskComment)
@@ -1115,6 +1186,9 @@ def get_task(
         "stage_label": wf.STAGE_LABELS_AR.get(stage, task.status),
         "start_date": task.start_date,
         "due_date": task.due_date,
+        "deadline_type": task.deadline_type,
+        "target_duration_minutes": task.target_duration_minutes,
+        "deadline_at": task.deadline_at,
         "acknowledged_at": task.acknowledged_at,
         "is_acknowledged": bool(task.acknowledged_at),
         "accepted_at": task.accepted_at,
@@ -1125,7 +1199,11 @@ def get_task(
         "blocked_at": task.blocked_at,
         "unblocked_at": task.unblocked_at,
         "review_notes": task.review_notes,
+        "requires_review": bool(getattr(task, "requires_review", True)),
+        "rework_reason_code": getattr(task, "rework_reason_code", None),
         "rework_count": task.rework_count or 0,
+        "pending_change_request": getattr(task, "pending_change_request", None),
+        "archived_at": getattr(task, "archived_at", None),
         "related_asset_id": str(task.related_asset_id) if task.related_asset_id else None,
         "related_asset_name": task.related_asset.asset_name if task.related_asset else None,
         "related_ticket_id": str(task.related_ticket_id) if task.related_ticket_id else None,
@@ -1158,6 +1236,8 @@ def get_task_telegram_status(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
 
     tlink = None
     if task.assigned_to_id:
@@ -1206,6 +1286,8 @@ def resend_task_telegram(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
 
     if not task.assigned_to_id:
         raise HTTPException(status_code=400, detail="المهمة غير مسندة إلى أي موظف")
@@ -1267,26 +1349,32 @@ def update_task(
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية التعديل على هذه المهمة")
 
-    user_roles = get_user_roles(current_user, db, company_id=task.company_id)
-    is_mgr = any(r in ["Super Admin", "Company Admin", "IT Manager"] for r in user_roles)
-    is_assignee = bool(current_user.employee_id and task.assigned_to_id == current_user.employee_id)
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية التعديل على هذه المهمة")
+    is_mgr = ctx.is_manager
+    is_assignee = bool((ctx.employee_id and task.assigned_to_id == ctx.employee_id) or task.assignee_id == ctx.user_id)
 
     if not is_mgr and not is_assignee:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية التعديل على هذه المهمة")
 
     # Separation of duties: Assignee cannot self-approve or mark task completed directly
-    if not is_mgr and payload.status in ["Completed", "Approved"]:
-        raise HTTPException(
-            status_code=403,
-            detail="لا يمكن اعتماد أو إكمال المهمة ذاتياً. يرجى تقديمها للمراجعة والاعتماد من قبل المدير.",
-        )
+    can_mgr = task_service.can_manage_task(current_user, task, db)
+    is_self_created = bool(task.assigned_by_id and str(task.assigned_by_id) == str(current_user.id))
+    if payload.status in ["Completed", "Approved", "Approved / Completed", "Done"]:
+        if not is_self_created and (not can_mgr or (is_assignee and not task_service.is_manager_or_admin(current_user, db, task.company_id))):
+            raise HTTPException(
+                status_code=403,
+                detail="لا يمكن اعتماد أو إكمال المهمة ذاتياً. يرجى تقديمها للمراجعة والاعتماد من قبل المدير.",
+            )
 
-    # Only managers can reassign tasks
-    if 'assigned_to_id' in payload.model_fields_set and payload.assigned_to_id != task.assigned_to_id and not is_mgr:
-        raise HTTPException(
-            status_code=403,
-            detail="إعادة إسناد المهام تتطلب صلاحية مدير.",
-        )
+    # Only managers can reassign tasks, and team managers can only reassign within their team
+    if 'assigned_to_id' in payload.model_fields_set and payload.assigned_to_id != task.assigned_to_id:
+        if not is_mgr:
+            raise HTTPException(
+                status_code=403,
+                detail="إعادة إسناد المهام تتطلب صلاحية مدير.",
+            )
+        assert_can_assign_to_employee(ctx, target_employee_id=payload.assigned_to_id)
 
     old_assigned_id = task.assigned_to_id
     old_status = task.status
@@ -1315,7 +1403,14 @@ def update_task(
     if 'related_ticket_id' in payload.model_fields_set:
         task.related_ticket_id = payload.related_ticket_id
     if 'assigned_to_id' in payload.model_fields_set:
-        task.assigned_to_id = payload.assigned_to_id
+        synced_uid, synced_eid = sync_task_assignee_fields(
+            db, task.company_id, employee_id=payload.assigned_to_id
+        )
+        task.assigned_to_id = synced_eid
+        task.assignee_id = synced_uid
+        if synced_eid != old_assigned_id:
+            task.accepted_at = None
+            task.acknowledged_at = None
     if payload.priority is not None:
         task.priority = payload.priority
     if payload.status is not None and payload.status != task.status:
@@ -1329,6 +1424,10 @@ def update_task(
         task.start_date = payload.start_date
     if payload.due_date is not None:
         task.due_date = payload.due_date
+    if payload.deadline_at is not None:
+        task.deadline_at = payload.deadline_at
+    if payload.deadline_type is not None:
+        task.deadline_type = payload.deadline_type
     if payload.notes is not None:
         task.notes = payload.notes
     if 'attachments' in payload.model_fields_set:
@@ -1382,6 +1481,10 @@ def add_task_comment(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية التعليق على هذه المهمة")
 
     comment = TaskComment(
         task_id=task.id,
@@ -1427,7 +1530,7 @@ def accept_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     updated = task_service.accept_task(task=task, user=current_user, db=db)
     return success_response(data={"id": str(updated.id), "status": updated.status}, message="تم قبول المهمة بنجاح")
 
@@ -1443,7 +1546,7 @@ def start_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     updated = task_service.start_task(task=task, user=current_user, db=db)
     return success_response(data={"id": str(updated.id), "status": updated.status}, message="تم بدء العمل على المهمة")
 
@@ -1460,7 +1563,7 @@ def block_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     if payload.attachments:
         task.attachments = _merge_task_attachments(task.attachments, payload.attachments)
     updated = task_service.block_task(task=task, blocker_reason=payload.reason, user=current_user, db=db)
@@ -1481,7 +1584,7 @@ async def attach_file_to_existing_task(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
 
     up_resp = await upload_task_attachment(
         file=file,
@@ -1537,7 +1640,7 @@ def route_uploaded_attachments_to_task(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
 
     task.attachments = _merge_task_attachments(task.attachments, payload.attachments)
     names = ", ".join(
@@ -1603,7 +1706,7 @@ def unblock_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     updated = task_service.unblock_task(task=task, user=current_user, db=db)
     return success_response(data={"id": str(updated.id), "status": updated.status}, message="تم إزالة المعوق واستئناف المهمة")
 
@@ -1620,7 +1723,7 @@ def submit_for_review_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     if payload.attachments:
         task.attachments = _merge_task_attachments(task.attachments, payload.attachments)
     updated = task_service.submit_for_review(task=task, notes=payload.notes, user=current_user, db=db)
@@ -1639,7 +1742,7 @@ def approve_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     if payload.attachments:
         task.attachments = _merge_task_attachments(task.attachments, payload.attachments)
     updated = task_service.approve_task(task=task, review_notes=payload.review_notes, reviewer=current_user, db=db)
@@ -1658,11 +1761,318 @@ def rework_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     if payload.attachments:
         task.attachments = _merge_task_attachments(task.attachments, payload.attachments)
-    updated = task_service.rework_task(task=task, rework_notes=payload.review_notes or "", reviewer=current_user, db=db)
-    return success_response(data={"id": str(updated.id), "status": updated.status, "rework_count": updated.rework_count, "attachments": updated.attachments}, message="تم طلب تعديلات إضافية على المهمة")
+    rework_labels = {
+        "incomplete": "نواقص — طلب استكمال",
+        "incorrect_result": "نتيجة خاطئة — طلب تصحيح",
+        "non_compliant": "مخالفة معيار — طلب معالجة عدم الامتثال",
+        "missing_evidence": "أدلة ناقصة — طلب إرفاق الأدلة",
+    }
+    rc = (payload.rework_reason_code or "").strip() or None
+    if rc in rework_labels:
+        task.rework_reason_code = rc
+    composed_notes = (
+        f"[{rework_labels[rc]}] {payload.review_notes or ''}".strip()
+        if rc in rework_labels
+        else (payload.review_notes or "")
+    )
+    updated = task_service.rework_task(task=task, rework_notes=composed_notes, reviewer=current_user, db=db)
+    return success_response(
+        data={
+            "id": str(updated.id),
+            "status": updated.status,
+            "rework_count": updated.rework_count,
+            "rework_reason_code": updated.rework_reason_code,
+            "attachments": updated.attachments,
+        },
+        message="تم إعادة المهمة للموظف مع توضيح أسباب التعديل",
+    )
+
+
+@router.post("/{task_id}/change-request")
+def request_task_change(
+    task_id: uuid.UUID,
+    payload: TaskChangeRequestCreate,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes L->P, AD->AH/AI, AL->AM: Request deadline extension, scope modification, or additional resources."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+
+    if not (
+        task_service.is_task_assignee(task, current_user)
+        or task_service.is_task_participant(task, current_user)
+        or task_service.can_manage_task(current_user, task, db)
+    ):
+        raise HTTPException(status_code=403, detail="فقط المكلف أو المشارك أو المدير يمكنه تقديم طلب تعديل")
+
+    req_type = (payload.request_type or "deadline").strip()
+    if req_type not in ("deadline", "scope", "resources"):
+        raise HTTPException(status_code=400, detail="نوع طلب التعديل غير صالح (deadline, scope, resources)")
+    if not payload.reason or not payload.reason.strip():
+        raise HTTPException(status_code=400, detail="يجب ذكر سبب طلب التعديل")
+
+    now_iso = datetime.utcnow().isoformat()
+    change_obj = {
+        "request_type": req_type,
+        "reason": payload.reason.strip(),
+        "proposed_due_date": payload.proposed_due_date.isoformat() if payload.proposed_due_date else None,
+        "proposed_notes": payload.proposed_notes.strip() if payload.proposed_notes else None,
+        "requested_by_id": str(current_user.id),
+        "requested_by_name": current_user.employee.full_name if current_user.employee else current_user.username,
+        "requested_at": now_iso,
+        "status": "pending",
+    }
+    task.pending_change_request = change_obj
+    type_ar = {"deadline": "تمديد الموعد", "scope": "تغيير النطاق", "resources": "توفير موارد/دعم"}[req_type]
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"📝 [طلب {type_ar}] {payload.reason.strip()}"))
+    if task.assigned_by_id and task.assigned_by_id != current_user.id:
+        create_notification(
+            db=db,
+            recipient_user_id=task.assigned_by_id,
+            company_id=task.company_id,
+            event_type="task_change_requested",
+            title=f"طلب {type_ar} على المهمة: {task.title}",
+            message=payload.reason.strip(),
+            related_record_type="task",
+            related_record_id=task.id,
+        )
+    db.commit()
+    log_audit(
+        db=db, action="TASK_CHANGE_REQUESTED", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values=change_obj,
+    )
+    return success_response(data={"id": str(task.id), "pending_change_request": change_obj}, message=f"تم إرسال طلب {type_ar} للمدير للمراجعة")
+
+
+@router.post("/{task_id}/change-request/decide")
+def decide_task_change_request(
+    task_id: uuid.UUID,
+    payload: TaskChangeRequestDecision,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes Q, AJ->AK: Manager approves or rejects a pending modification/scope/deadline request."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="قرار الموافقة أو الرفض على طلب التعديل يتطلب صلاحية إدارية")
+
+    pending = dict(task.pending_change_request or {}) if isinstance(task.pending_change_request, dict) else None
+    if not pending or pending.get("status") != "pending":
+        raise HTTPException(status_code=400, detail="لا يوجد طلب تعديل معلق على هذه المهمة")
+
+    dec = (payload.decision or "").strip().lower()
+    if dec not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="القرار يجب أن يكون approve أو reject")
+
+    pending["status"] = "approved" if dec == "approve" else "rejected"
+    pending["decision_by_id"] = str(current_user.id)
+    pending["decision_by_name"] = current_user.username
+    pending["decision_notes"] = payload.decision_notes.strip() if payload.decision_notes else None
+    pending["decided_at"] = datetime.utcnow().isoformat()
+    task.pending_change_request = pending
+
+    if dec == "approve":
+        if pending.get("proposed_due_date"):
+            try:
+                task.due_date = date.fromisoformat(pending["proposed_due_date"])
+            except ValueError:
+                pass
+        if pending.get("proposed_notes"):
+            task.notes = f"{task.notes or ''}\n[تحديث معتمد]: {pending['proposed_notes']}".strip()
+        if payload.require_reack:
+            task.acknowledged_at = None
+
+    verdict_ar = "الموافقة على طلب التعديل وتحديث المهمة" if dec == "approve" else "رفض طلب التعديل"
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"⚖️ [{verdict_ar}] {payload.decision_notes or ''}".strip()))
+    if task.assigned_to and task.assigned_to.user:
+        create_notification(
+            db=db,
+            recipient_user_id=task.assigned_to.user.id,
+            company_id=task.company_id,
+            event_type="task_change_decided",
+            title=f"تم {verdict_ar}: {task.title}",
+            message=payload.decision_notes or verdict_ar,
+            related_record_type="task",
+            related_record_id=task.id,
+        )
+    db.commit()
+    log_audit(
+        db=db, action=f"TASK_CHANGE_{dec.upper()}", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values=pending,
+    )
+    return success_response(data={"id": str(task.id), "pending_change_request": pending, "due_date": task.due_date}, message=f"تم {verdict_ar}")
+
+
+@router.post("/{task_id}/objection/resolve")
+def resolve_task_objection(
+    task_id: uuid.UUID,
+    payload: TaskObjectionDecision,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes S->T: Manager resolves an employee's reasoned objection/rejection with 5 structured decisions."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="مراجعة الاعتراض واتخاذ القرار تتطلب صلاحية إدارية")
+
+    dec = (payload.decision or "").strip()
+    if dec not in ("confirm_assignment", "modify", "add_support", "reassign", "cancel"):
+        raise HTTPException(status_code=400, detail="قرار مراجعة الاعتراض غير صالح")
+
+    now = datetime.utcnow()
+    if dec == "confirm_assignment":
+        task.status = "Accepted"
+        task.accepted_at = now
+        msg = "تم تثبيت الإسناد واعتماد استمرار المهمة"
+    elif dec == "modify":
+        if payload.new_due_date:
+            task.due_date = payload.new_due_date
+        task.status = "Assigned"
+        task.accepted_at = None
+        task.acknowledged_at = None
+        msg = "تم تعديل تفاصيل المهمة وإعادة إسنادها للإقرار"
+    elif dec == "add_support":
+        task.status = "Accepted"
+        task.accepted_at = now
+        msg = "تم توفير دعم وموارد إضافية وتفعيل المهمة"
+    elif dec == "reassign":
+        if not payload.new_assigned_to_id:
+            raise HTTPException(status_code=400, detail="يرجى تحديد الموظف البديل لإعادة الإسناد")
+        validate_assignee(db, task.company_id, payload.new_assigned_to_id)
+        synced_uid, synced_eid = sync_task_assignee_fields(db, task.company_id, employee_id=payload.new_assigned_to_id)
+        task.assigned_to_id = synced_eid
+        task.assignee_id = synced_uid
+        task.status = "Assigned"
+        task.accepted_at = None
+        task.acknowledged_at = None
+        msg = "تمت إعادة إسناد المهمة لموظف بديل بنجاح"
+    else:  # cancel
+        task.status = "Cancelled"
+        msg = "تم إلغاء المهمة مع توثيق قرار مراجعة الاعتراض"
+
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"⚖️ [قرار مراجعة الاعتراض: {dec}] {payload.notes or msg}"))
+    db.commit()
+    log_audit(
+        db=db, action=f"TASK_OBJECTION_{dec.upper()}", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values={"decision": dec, "status": task.status, "notes": payload.notes},
+    )
+    return success_response(data={"id": str(task.id), "status": task.status, "decision": dec}, message=msg)
+
+
+@router.post("/{task_id}/archive")
+def archive_task(
+    task_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Flowchart nodes BH->BI: Archive a Completed or Cancelled task while preserving full history."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="أرشفة المهمة تتطلب صلاحية إدارية")
+    if task.status not in ("Completed", "Cancelled"):
+        raise HTTPException(status_code=400, detail="يمكن أرشفة المهام المكتملة أو الملغاة فقط")
+
+    task.archived_at = datetime.utcnow()
+    task.status = "Archived"
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content="🗄️ تم إغلاق وأرشفة المهمة رسمياً"))
+    db.commit()
+    log_audit(
+        db=db, action="TASK_ARCHIVED", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        new_values={"status": "Archived", "archived_at": task.archived_at.isoformat()},
+    )
+    return success_response(data={"id": str(task.id), "status": task.status, "archived_at": task.archived_at}, message="تمت أرشفة المهمة وحفظ سجلها بالكامل")
+
+
+@router.post("/{task_id}/hold")
+def hold_task(
+    task_id: uuid.UUID,
+    payload: TaskBlockRequest,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Pause a task officially (On Hold) with mandatory reason and SLA pause."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="إيقاف المهمة مؤقتاً يتطلب صلاحية إدارية")
+    if task.status in ("Completed", "Cancelled", "Archived"):
+        raise HTTPException(status_code=400, detail="لا يمكن إيقاف مهمة مكتملة أو ملغاة أو مؤرشفة")
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="يجب ذكر سبب الإيقاف المؤقت")
+
+    prev_status = task.status
+    task.status = "On Hold"
+    task.on_hold_reason = reason
+    task.on_hold_at = datetime.utcnow()
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content=f"⏸️ [إيقاف مؤقت - On Hold] {reason}"))
+    db.commit()
+    log_audit(
+        db=db, action="TASK_ON_HOLD", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        old_values={"status": prev_status},
+        new_values={"status": "On Hold", "on_hold_reason": reason},
+    )
+    return success_response(
+        data={"id": str(task.id), "status": task.status, "on_hold_reason": task.on_hold_reason, "on_hold_at": task.on_hold_at},
+        message="تم إيقاف المهمة مؤقتاً وتعليق احتساب SLA",
+    )
+
+
+@router.post("/{task_id}/resume")
+def resume_held_task(
+    task_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Resume a task from On Hold back to In Progress."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+    task_service.assert_task_access(task, current_user, active_cid, db)
+    if not task_service.can_manage_task(current_user, task, db):
+        raise HTTPException(status_code=403, detail="استئناف المهمة الموقوفة يتطلب صلاحية إدارية")
+    if task.status != "On Hold":
+        raise HTTPException(status_code=400, detail="المهمة ليست في حالة إيقاف مؤقت")
+
+    task.status = "In Progress"
+    task.on_hold_reason = None
+    db.add(TaskComment(task_id=task.id, user_id=current_user.id, content="▶️ تم استئناف تنفيذ المهمة وإعادة تفعيل SLA"))
+    db.commit()
+    log_audit(
+        db=db, action="TASK_RESUMED", resource_type="Task",
+        resource_id=str(task.id), user_id=current_user.id, company_id=task.company_id,
+        old_values={"status": "On Hold"},
+        new_values={"status": "In Progress"},
+    )
+    return success_response(data={"id": str(task.id), "status": task.status}, message="تم استئناف المهمة بنجاح")
 
 
 @router.post("/{task_id}/reject")
@@ -1677,7 +2087,7 @@ def reject_task_endpoint(
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-    task_service.assert_task_access(task, current_user, active_cid)
+    task_service.assert_task_access(task, current_user, active_cid, db)
     reason = payload.reason if payload else "اعتذار الفني عن استلام المهمة"
     updated = task_service.reject_task(task=task, reason=reason, user=current_user, db=db)
     return success_response(data={"id": str(updated.id), "status": updated.status}, message="تم تسجيل رفض المهمة بنجاح")
@@ -1701,9 +2111,14 @@ def _workflow_endpoint(action: str):
         task = db.query(Task).filter(Task.id == task_id).first()
         if not task:
             raise HTTPException(status_code=404, detail="المهمة غير موجودة")
+        ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+        assert_record_scope(db, task, ctx, "ليس لديك صلاحية تنفيذ هذا الإجراء على المهمة")
+        is_priv = task_service.is_manager_or_admin(current_user, db, task.company_id) or (
+            ctx.is_team_scope and bool(task.assigned_to_id and task.assigned_to_id in ctx.team_employee_ids)
+        )
         actor = wf.Actor(
             user_id=current_user.id, employee_id=current_user.employee_id, name=current_user.username,
-            company_id=active_cid, privileged=task_service.is_manager_or_admin(current_user, db, task.company_id),
+            company_id=active_cid, privileged=is_priv,
             superadmin=bool(current_user.is_superadmin), source="dashboard")
         try:
             outcome = wf.transition(db, task, actor, action, body.reason)
@@ -1721,10 +2136,90 @@ for _action in ("complete", "clarify", "reopen", "cancel"):
 
 # ── Broadcast & Deadline Intelligence (Phase 2 & 3) ──────────────────────
 
+_BROADCAST_ROLES = ["Super Admin", "Company Admin", "IT Manager", "IT Technician"]
+
+
+class _BroadcastPreviewBody(__import__("pydantic").BaseModel):
+    target_type: str = "employees"
+    recipient_ids: List[uuid.UUID] = []
+    department_id: Optional[uuid.UUID] = None
+    branch_id: Optional[uuid.UUID] = None
+    company_id: Optional[uuid.UUID] = None
+
+
+@router.post("/broadcast/preview")
+def preview_broadcast_recipients(
+    payload: _BroadcastPreviewBody,
+    current_user: User = Depends(require_role(_BROADCAST_ROLES)),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Resolve who will receive a broadcast before sending it (same resolver as the real send)."""
+    target_cid = resolve_company_scope(current_user, active_cid, payload.company_id)
+    recipients = resolve_broadcast_recipients(
+        db, target_cid, payload.target_type,
+        recipient_ids=payload.recipient_ids, department_id=payload.department_id, branch_id=payload.branch_id,
+    )
+    emp_ids = [e.id for e in recipients]
+    linked = set()
+    if emp_ids:
+        linked = {
+            r[0] for r in db.query(TelegramUserLink.employee_id).filter(
+                TelegramUserLink.company_id == target_cid,
+                TelegramUserLink.employee_id.in_(emp_ids),
+                TelegramUserLink.is_verified == True,  # noqa: E712
+            ).all()
+        }
+    return success_response(data={
+        "count": len(recipients),
+        "telegram_linked_count": len(linked),
+        "recipients": [
+            {"id": str(e.id), "full_name": e.full_name, "job_title": e.job_title, "is_telegram_linked": e.id in linked}
+            for e in recipients
+        ],
+    })
+
+
+@router.get("/broadcast/{group_id}/acknowledgements")
+def announcement_acknowledgements(
+    group_id: uuid.UUID,
+    current_user: User = Depends(require_role(_BROADCAST_ROLES)),
+    active_cid: uuid.UUID = Depends(get_user_company_id),
+    db: Session = Depends(get_db),
+):
+    """Who has read / acknowledged an announcement (in-app read or Telegram ✅ button)."""
+    from app.models.notification import Notification
+
+    rows = (
+        db.query(Notification)
+        .filter(
+            Notification.company_id == active_cid,
+            Notification.related_record_type == "announcement",
+            Notification.related_record_id == group_id,
+        )
+        .all()
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="التعميم غير موجود")
+    users = {u.id: u for u in db.query(User).filter(User.id.in_([n.recipient_user_id for n in rows])).all()}
+
+    def _name(uid):
+        u = users.get(uid)
+        return (u.employee.full_name if u and u.employee else (u.username if u else None))
+
+    items = [{"user_id": str(n.recipient_user_id), "full_name": _name(n.recipient_user_id),
+              "acknowledged_at": n.read_at} for n in rows]
+    return success_response(data={
+        "total": len(items),
+        "acknowledged": sum(1 for i in items if i["acknowledged_at"]),
+        "items": sorted(items, key=lambda i: (i["acknowledged_at"] is None, i["full_name"] or "")),
+    })
+
+
 @router.post("/broadcast")
 def broadcast_tasks(
     payload: TaskBroadcastCreate,
-    current_user: User = Depends(require_role(["Super Admin", "Company Admin", "IT Manager", "IT Technician"])),
+    current_user: User = Depends(require_role(_BROADCAST_ROLES)),
     active_cid: uuid.UUID = Depends(get_user_company_id),
     db: Session = Depends(get_db),
 ):
@@ -1734,20 +2229,37 @@ def broadcast_tasks(
     - Announcement: Broadcasts a bulletin without creating task records.
     """
     target_cid = resolve_company_scope(current_user, active_cid, payload.company_id)
-    if not payload.recipient_ids:
-        raise HTTPException(status_code=400, detail="يرجى تحديد مستلم واحد على الأقل للبث")
+    recipients = resolve_broadcast_recipients(
+        db, target_cid, payload.target_type,
+        recipient_ids=payload.recipient_ids, department_id=payload.department_id, branch_id=payload.branch_id,
+    )
+    if not recipients:
+        raise HTTPException(status_code=400, detail="لا يوجد موظفون نشطون ضمن الوجهة المحددة")
 
-    # Deduplicate recipient_ids preserving order
-    unique_recipients = list(dict.fromkeys(payload.recipient_ids))
+    unique_recipients = [e.id for e in recipients]
     target_duration = payload.target_duration_minutes or DEFAULT_TARGET_DURATIONS.get(payload.priority, 4320)
     deadline_at = payload.deadline_at or resolve_task_deadline(payload.priority, payload.deadline_type, target_duration, payload.deadline_at)
     broadcast_group_id = uuid.uuid4()
 
     if payload.broadcast_mode == "announcement":
+        from app.services.telegram_service import get_telegram_config, send_telegram_direct_message
+
+        bot_token = get_telegram_config(db, target_cid)[1] if payload.notify_telegram else None
+        links = {}
+        if bot_token:
+            links = {
+                lk.employee_id: lk
+                for lk in db.query(TelegramUserLink).filter(
+                    TelegramUserLink.company_id == target_cid,
+                    TelegramUserLink.employee_id.in_(unique_recipients),
+                    TelegramUserLink.is_verified == True,  # noqa: E712
+                ).all()
+            }
+        ack_markup = {"inline_keyboard": [[{"text": "✅ تم الاطلاع والعلم", "callback_data": f"ann:ack:{broadcast_group_id}"}]]}
         notified_count = 0
-        for emp_id in unique_recipients:
-            emp = db.query(Employee).filter(Employee.id == emp_id, Employee.company_id == target_cid).first()
-            if emp and emp.user:
+        telegram_sent = 0
+        for emp in recipients:
+            if emp.user:
                 create_notification(
                     db=db,
                     recipient_user_id=emp.user.id,
@@ -1759,40 +2271,52 @@ def broadcast_tasks(
                     related_record_id=broadcast_group_id,
                 )
                 notified_count += 1
-            if payload.notify_telegram:
-                link = db.query(TelegramUserLink).filter(TelegramUserLink.employee_id == emp_id, TelegramUserLink.is_verified == True).first()
-                if link and link.telegram_chat_id:
-                    from app.services.telegram_service import get_telegram_config, send_telegram_direct_message
-                    _, bot_token, _ = get_telegram_config(db, target_cid)
-                    if bot_token:
-                        send_telegram_direct_message(
+            link = links.get(emp.id)
+            if bot_token and link and link.telegram_chat_id:
+                res = send_telegram_direct_message(
+                    bot_token=bot_token,
+                    chat_id=link.telegram_chat_id,
+                    text=f"📢 <b>تعميم إداري</b>\n\n<b>{payload.title}</b>\n\n{payload.description or ''}\n\n<i>المرسل: {current_user.username}</i>",
+                    reply_markup=ack_markup,
+                )
+                if res.get("success"):
+                    telegram_sent += 1
+                    if payload.attachments:
+                        from app.services.telegram_service import send_task_attachments_to_telegram
+                        send_task_attachments_to_telegram(
                             bot_token=bot_token,
                             chat_id=link.telegram_chat_id,
-                            text=f"📢 <b>تعميم إداري عاجل</b>\n\n<b>{payload.title}</b>\n\n{payload.description or ''}\n\n<i>المرسل: {current_user.username}</i>",
+                            company_id=target_cid,
+                            attachments=payload.attachments,
+                            task_title=payload.title,
                         )
         log_audit(
             db=db, action="BROADCAST_ANNOUNCEMENT", resource_type="Announcement",
             resource_id=str(broadcast_group_id), user_id=current_user.id, company_id=target_cid,
-            new_values={"title": payload.title, "recipients_count": len(unique_recipients)},
+            new_values={"title": payload.title, "recipients_count": len(unique_recipients), "target_type": payload.target_type},
         )
         return success_response(
-            data={"broadcast_group_id": str(broadcast_group_id), "notified_count": notified_count, "mode": "announcement"},
-            message=f"تم بث التعميم بنجاح إلى {len(unique_recipients)} موظف",
+            data={"broadcast_group_id": str(broadcast_group_id), "notified_count": notified_count,
+                  "telegram_sent": telegram_sent, "mode": "announcement"},
+            message=f"تم إرسال التعميم إلى {len(unique_recipients)} موظف",
         )
 
     elif payload.broadcast_mode == "shared":
-        accountable_emp_id = payload.accountable_id or unique_recipients[0]
+        accountable_emp_id = payload.accountable_id if payload.accountable_id in unique_recipients else unique_recipients[0]
         validate_assignee(db, target_cid, accountable_emp_id)
+        synced_uid, synced_eid = sync_task_assignee_fields(db, target_cid, employee_id=accountable_emp_id)
 
         shared_task = Task(
             company_id=target_cid,
             branch_id=payload.branch_id,
             title=payload.title.strip(),
             description=payload.description,
-            assigned_to_id=accountable_emp_id,
+            assigned_to_id=synced_eid,
+            assignee_id=synced_uid,
             assigned_by_id=current_user.id,
+            requester_id=current_user.id,
             priority=payload.priority,
-            status="To Do",
+            status="Assigned",
             start_date=date.today(),
             due_date=payload.due_date or deadline_at.date(),
             deadline_type=payload.deadline_type,
@@ -1802,26 +2326,24 @@ def broadcast_tasks(
             broadcast_mode="shared",
             broadcast_group_id=broadcast_group_id,
             is_accountable=True,
+            attachments=payload.attachments,
         )
         db.add(shared_task)
         db.flush()
 
-        for emp_id in unique_recipients:
-            role_type = "accountable" if emp_id == accountable_emp_id else "collaborator"
-            participant = TaskParticipant(
+        for emp in recipients:
+            role_type = "accountable" if emp.id == accountable_emp_id else "collaborator"
+            db.add(TaskParticipant(
                 task_id=shared_task.id,
-                employee_id=emp_id,
+                employee_id=emp.id,
                 role_type=role_type,
                 status="active",
-            )
-            db.add(participant)
-
-            emp = db.query(Employee).filter(Employee.id == emp_id).first()
-            if emp and emp.user:
+            ))
+            if emp.user:
                 create_notification(
                     db=db, recipient_user_id=emp.user.id, company_id=target_cid,
                     event_type="task_assigned",
-                    title=f"تم إشراكك في مهمة جماعية ({'المسؤول الأول' if role_type == 'accountable' else 'فريق العمل'})",
+                    title=f"إسناد قِسمي مشترك ({'المسؤول الأول' if role_type == 'accountable' else 'فريق العمل'})",
                     message=f"المهمة: {shared_task.title}",
                     related_record_type="task",
                     related_record_id=shared_task.id,
@@ -1831,39 +2353,85 @@ def broadcast_tasks(
         db.refresh(shared_task)
         if payload.notify_telegram:
             try:
-                enqueue_task_notification(db=db, task=shared_task, event_type="task.assigned")
+                from app.services.telegram_service import (
+                    dispatch_outbox_notifications,
+                    get_telegram_config,
+                    send_task_attachments_to_telegram,
+                    send_telegram_direct_message,
+                )
+                outbox_entry = enqueue_task_notification(db=db, task=shared_task, event_type="task.assigned")
                 db.commit()
+                if outbox_entry:
+                    dispatch_outbox_notifications(db=db, limit=5, outbox_id=outbox_entry.id)
+                # Also notify department collaborators with a one-tap Claim button + attachments
+                bot_token = get_telegram_config(db, target_cid)[1]
+                if bot_token:
+                    collab_ids = [e.id for e in recipients if e.id != accountable_emp_id]
+                    if collab_ids:
+                        collab_links = db.query(TelegramUserLink).filter(
+                            TelegramUserLink.company_id == target_cid,
+                            TelegramUserLink.employee_id.in_(collab_ids),
+                            TelegramUserLink.is_verified == True,  # noqa: E712
+                        ).all()
+                        claim_kb = {"inline_keyboard": [[
+                            {"text": "✋ استلام المهمة والبدء بها", "callback_data": f"act:claim:{shared_task.id}"},
+                            {"text": "📋 التفاصيل", "callback_data": f"act:info:{shared_task.id}"},
+                        ]]}
+                        for lk in collab_links:
+                            if lk.telegram_chat_id:
+                                send_telegram_direct_message(
+                                    bot_token=bot_token,
+                                    chat_id=lk.telegram_chat_id,
+                                    text=(
+                                        f"👥 <b>إسناد قِسمي مشترك جديد</b>\n\n"
+                                        f"📝 <b>{shared_task.title}</b>\n"
+                                        f"⚡ الأولوية: {shared_task.priority}\n"
+                                        f"{(shared_task.description[:180] + '...') if shared_task.description and len(shared_task.description) > 180 else (shared_task.description or '')}"
+                                    ),
+                                    reply_markup=claim_kb,
+                                )
+                                if payload.attachments:
+                                    send_task_attachments_to_telegram(
+                                        bot_token=bot_token,
+                                        chat_id=lk.telegram_chat_id,
+                                        company_id=target_cid,
+                                        attachments=payload.attachments,
+                                        task_title=shared_task.title,
+                                    )
             except Exception:
                 pass
 
         log_audit(
             db=db, action="CREATE_SHARED_TASK", resource_type="Task",
             resource_id=str(shared_task.id), user_id=current_user.id, company_id=target_cid,
-            new_values={"title": shared_task.title, "participants_count": len(unique_recipients)},
+            new_values={"title": shared_task.title, "participants_count": len(unique_recipients), "target_type": payload.target_type},
         )
         return success_response(
             data={"id": str(shared_task.id), "broadcast_group_id": str(broadcast_group_id), "mode": "shared", "participants_count": len(unique_recipients)},
-            message="تم إنشاء وتوزيع المهمة المشتركة بنجاح",
+            message="تم إنشاء وتوزيع الإسناد القِسمي المشترك بنجاح",
         )
 
     else:
         # Individual mode
         created_tasks = []
-        for emp_id in unique_recipients:
+        for emp in recipients:
             try:
-                validate_assignee(db, target_cid, emp_id)
+                validate_assignee(db, target_cid, emp.id)
             except Exception:
                 continue
+            synced_uid, synced_eid = sync_task_assignee_fields(db, target_cid, employee_id=emp.id)
 
             ind_task = Task(
                 company_id=target_cid,
                 branch_id=payload.branch_id,
                 title=payload.title.strip(),
                 description=payload.description,
-                assigned_to_id=emp_id,
+                assigned_to_id=synced_eid,
+                assignee_id=synced_uid,
                 assigned_by_id=current_user.id,
+                requester_id=current_user.id,
                 priority=payload.priority,
-                status="To Do",
+                status="Assigned",
                 start_date=date.today(),
                 due_date=payload.due_date or deadline_at.date(),
                 deadline_type=payload.deadline_type,
@@ -1873,17 +2441,17 @@ def broadcast_tasks(
                 broadcast_mode="individual",
                 broadcast_group_id=broadcast_group_id,
                 is_accountable=True,
+                attachments=payload.attachments,
             )
             db.add(ind_task)
             db.flush()
             created_tasks.append(ind_task)
 
-            emp = db.query(Employee).filter(Employee.id == emp_id).first()
-            if emp and emp.user:
+            if emp.user:
                 create_notification(
                     db=db, recipient_user_id=emp.user.id, company_id=target_cid,
                     event_type="task_assigned",
-                    title="تم إسناد مهمة جديدة إليك (إسناد فردي متعدد)",
+                    title="تكليف فردي مستقل جديد",
                     message=f"المهمة: {ind_task.title}",
                     related_record_type="task",
                     related_record_id=ind_task.id,
@@ -1895,14 +2463,20 @@ def broadcast_tasks(
                     pass
 
         db.commit()
+        if payload.notify_telegram and created_tasks:
+            try:
+                from app.services.telegram_service import dispatch_outbox_notifications
+                dispatch_outbox_notifications(db=db, limit=max(len(created_tasks), 20), company_id=target_cid)
+            except Exception:
+                pass
         log_audit(
             db=db, action="CREATE_BROADCAST_TASKS", resource_type="Task",
             resource_id=str(broadcast_group_id), user_id=current_user.id, company_id=target_cid,
-            new_values={"title": payload.title, "tasks_created": len(created_tasks)},
+            new_values={"title": payload.title, "tasks_created": len(created_tasks), "target_type": payload.target_type},
         )
         return success_response(
             data={"broadcast_group_id": str(broadcast_group_id), "tasks_created": len(created_tasks), "mode": "individual"},
-            message=f"تم إنشاء وتوزيع {len(created_tasks)} مهمة فردية بنجاح",
+            message=f"تم إنشاء وتوزيع {len(created_tasks)} تكليف فردي مستقل بنجاح",
         )
 
 
@@ -1915,10 +2489,10 @@ def get_deadline_metrics(
 ):
     """Retrieve live countdown and deadline compliance metrics."""
     target_cid = resolve_company_scope(current_user, active_cid, company_id)
+    ctx = resolve_scope_context(db, current_user, target_cid)
     now = datetime.utcnow()
 
-    active_tasks = db.query(Task).filter(
-        Task.company_id == target_cid,
+    active_tasks = apply_scope_filter(db.query(Task), Task, ctx).filter(
         Task.status.notin_(["Completed", "Cancelled", "Closed"]),
     ).all()
 
@@ -1976,7 +2550,7 @@ def assign_task_endpoint(
     task_id: uuid.UUID,
     payload: TaskAssignRequest,
     request: Request,
-    current_user: User = Depends(require_granular_permission(GranularPermission.TASK_ASSIGN)),
+    current_user: User = Depends(get_current_user),
     active_cid: uuid.UUID = Depends(get_user_company_id),
     db: Session = Depends(get_db),
 ):
@@ -1986,6 +2560,11 @@ def assign_task_endpoint(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية إسناد هذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    if not has_granular_permission(current_user, GranularPermission.TASK_ASSIGN, task.company_id, db) and not ctx.is_team_scope:
+        raise HTTPException(status_code=403, detail="ليس لديك صلاحية إسناد هذه المهمة")
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية إسناد هذه المهمة")
+    assert_can_assign_to_employee(ctx, target_employee_id=payload.employee_id, target_user_id=payload.assignee_id)
 
     idem_key = extract_idempotency_key(request)
     req_path = f"/api/v1/tasks/{task_id}/assign"
@@ -2065,6 +2644,8 @@ def transition_task_endpoint(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية تعديل حالة هذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية تعديل حالة هذه المهمة")
 
     idem_key = extract_idempotency_key(request)
     req_path = f"/api/v1/tasks/{task_id}/transition"
@@ -2111,6 +2692,8 @@ def list_task_checklist(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
     rows = (
         db.query(TaskChecklistItem)
         .filter(TaskChecklistItem.task_id == task.id, TaskChecklistItem.company_id == task.company_id)
@@ -2146,6 +2729,8 @@ def add_task_checklist_item(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية تعديل هذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية تعديل هذه المهمة")
     if not has_granular_permission(current_user, GranularPermission.TASK_TRANSITION, task.company_id, db):
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية إضافة عنصر تحقق")
 
@@ -2192,6 +2777,10 @@ def update_task_checklist_item(
         raise HTTPException(status_code=404, detail="عنصر قائمة التحقق غير موجود")
     if not current_user.is_superadmin and item.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية تعديل هذا العنصر")
+    parent_task = db.query(Task).filter(Task.id == task_id).first()
+    ctx = resolve_scope_context(db, current_user, item.company_id if current_user.is_superadmin else active_cid)
+    if parent_task:
+        assert_record_scope(db, parent_task, ctx, "ليس لديك صلاحية تعديل هذا العنصر")
     if not has_granular_permission(current_user, GranularPermission.TASK_TRANSITION, item.company_id, db):
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية تعديل قائمة التحقق")
 
@@ -2240,6 +2829,10 @@ def delete_task_checklist_item(
         raise HTTPException(status_code=404, detail="عنصر قائمة التحقق غير موجود")
     if not current_user.is_superadmin and item.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية حذف هذا العنصر")
+    parent_task = db.query(Task).filter(Task.id == task_id).first()
+    ctx = resolve_scope_context(db, current_user, item.company_id if current_user.is_superadmin else active_cid)
+    if parent_task:
+        assert_record_scope(db, parent_task, ctx, "ليس لديك صلاحية حذف هذا العنصر")
     if not has_granular_permission(current_user, GranularPermission.TASK_TRANSITION, item.company_id, db):
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية حذف عنصر قائمة التحقق")
     db.delete(item)
@@ -2259,6 +2852,8 @@ def list_task_subtasks(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and parent.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, parent.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, parent, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
     subs = (
         db.query(Task)
         .filter(Task.parent_task_id == parent.id, Task.company_id == parent.company_id)
@@ -2295,6 +2890,8 @@ def add_task_watcher(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
 
     target_uid = payload.user_id or current_user.id
     target_user = db.query(User).filter(User.id == target_uid, User.is_deleted == False).first()
@@ -2337,6 +2934,8 @@ def remove_task_watcher(
         raise HTTPException(status_code=404, detail="المهمة غير موجودة")
     if not current_user.is_superadmin and task.company_id != active_cid:
         raise HTTPException(status_code=403, detail="ليس لديك صلاحية الوصول لهذه المهمة")
+    ctx = resolve_scope_context(db, current_user, task.company_id if current_user.is_superadmin else active_cid)
+    assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول لهذه المهمة")
     w = db.query(TaskWatcher).filter(TaskWatcher.task_id == task.id, TaskWatcher.user_id == user_id).first()
     if w:
         db.delete(w)

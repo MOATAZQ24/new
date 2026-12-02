@@ -124,6 +124,27 @@ class HelpDeskTicket(UUIDMixin, TimestampMixin, Base):
     )
     require_tasks_done_to_close: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
+    # Policy IT-SD-POL-001 (Request Intake & Ticket Registration)
+    source_channel: Mapped[str] = mapped_column(String(50), default="Portal", nullable=False)
+    department_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("departments.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    related_service: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
+    previous_ticket_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("helpdesk_tickets.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    requester_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_emergency: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    emergency_justification: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    pre_ticket_actions: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_security_restricted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    intake_disposition: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # Normal, Duplicate, NonIT, Incomplete
+    disposition_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
     resolved_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

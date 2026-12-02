@@ -30,6 +30,7 @@ export interface UserProfile {
   is_superadmin: boolean;
   must_change_password?: boolean;
   roles: string[];
+  module_access?: Record<string, boolean>;
   companies: CompanyInfo[];
   active_company_id?: string;
   employee_id?: string;

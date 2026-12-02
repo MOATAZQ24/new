@@ -18,11 +18,13 @@ import { StatusBadge } from "@/components/ui/Badge";
 import { Icons } from "@/components/ui/Icons";
 import { Mic } from "lucide-react";
 import { EnterpriseDonutChart } from "@/components/ui/EnterpriseCharts";
+import { EmployeeAccessPanel } from "@/components/employees/EmployeeAccessPanel";
 import { api } from "@/lib/api";
 import { useToast } from "@/context/ToastContext";
 
 type ProfileTab =
   | "overview"
+  | "access"
   | "tasks"
   | "assets"
   | "tickets"
@@ -246,6 +248,7 @@ export default function Employee360ProfilePage() {
 
   const tabs: { id: ProfileTab; label: string }[] = [
     { id: "overview", label: "نظرة عامة (Overview)" },
+    { id: "access", label: "الصلاحيات و Telegram" },
     { id: "tasks", label: "المهام (Tasks)" },
     { id: "assets", label: "الأصول والعهد (Assets & Custody)" },
     { id: "tickets", label: "التذاكر والنشاط التقني (Tickets)" },
@@ -415,6 +418,17 @@ export default function Employee360ProfilePage() {
                   />
                 </div>
               </div>
+            )}
+
+            {/* TAB B: ACCESS, PERMISSIONS & TELEGRAM */}
+            {activeTab === "access" && (
+              <EmployeeAccessPanel
+                employeeId={ov.id}
+                employeeName={ov.full_name}
+                onUpdated={() => {
+                  void loadProfile();
+                }}
+              />
             )}
 
             {/* TAB D: TASKS */}

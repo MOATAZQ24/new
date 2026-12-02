@@ -18,6 +18,7 @@ Enforces:
 import hashlib
 import secrets
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Optional, Dict, Any
 from fastapi import HTTPException, status
@@ -32,25 +33,36 @@ from app.services import email_service
 
 logger = logging.getLogger(__name__)
 
-# In-memory rate limiting tracker: IP / identifier -> list of request timestamps
+# Thread-safe bounded in-memory rate limiting tracker: key -> list of request timestamps
+_RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_STORE: Dict[str, list] = {}
+_RATE_LIMIT_MAX_KEYS = 5000
 
 
 def check_rate_limit(key: str, max_requests: int = 5, window_minutes: int = 15) -> None:
-    """Enforce rate limits per IP or identifier within a sliding time window."""
+    """Enforce thread-safe, bounded sliding-window rate limits per IP or identifier."""
     now = datetime.utcnow()
     window_start = now - timedelta(minutes=window_minutes)
 
-    timestamps = _RATE_LIMIT_STORE.get(key, [])
-    # Filter out timestamps outside window
-    timestamps = [ts for ts in timestamps if ts > window_start]
-    if len(timestamps) >= max_requests:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="تم تجاوز الحد المسموح به من الطلبات مؤقتاً. يرجى الانتظار والمحاولة لاحقاً.",
-        )
-    timestamps.append(now)
-    _RATE_LIMIT_STORE[key] = timestamps
+    with _RATE_LIMIT_LOCK:
+        # Periodically prune stale keys to prevent unbounded memory growth
+        if len(_RATE_LIMIT_STORE) > _RATE_LIMIT_MAX_KEYS:
+            stale = [
+                k for k, ts_list in _RATE_LIMIT_STORE.items()
+                if not ts_list or max(ts_list) <= window_start
+            ]
+            for k in stale:
+                _RATE_LIMIT_STORE.pop(k, None)
+
+        timestamps = [ts for ts in _RATE_LIMIT_STORE.get(key, []) if ts > window_start]
+        if len(timestamps) >= max_requests:
+            _RATE_LIMIT_STORE[key] = timestamps
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="تم تجاوز الحد المسموح به من الطلبات مؤقتاً. يرجى الانتظار والمحاولة لاحقاً.",
+            )
+        timestamps.append(now)
+        _RATE_LIMIT_STORE[key] = timestamps
 
 
 def hash_reset_token(raw_token: str) -> str:
@@ -74,9 +86,8 @@ def request_password_reset(
             detail="يرجى إدخال اسم المستخدم أو البريد الإلكتروني المسجل",
         )
 
-    # Apply rate limiting per IP and per identifier
-    if ip_address:
-        check_rate_limit(f"ip_reset:{ip_address}", max_requests=5, window_minutes=15)
+    # Apply rate limiting per IP (always enforced even if client IP is absent) and per identifier
+    check_rate_limit(f"ip_reset:{ip_address or 'unknown'}", max_requests=5, window_minutes=15)
     check_rate_limit(f"ident_reset:{clean_id.lower()}", max_requests=3, window_minutes=15)
 
     # Generic success message returned in all outcomes
@@ -155,15 +166,15 @@ def verify_reset_token(
     ip_address: Optional[str] = None,
 ) -> PasswordResetToken:
     """Validate token format, existence, single-use, and expiration."""
+    # Always rate-limit BEFORE format checks to prevent unthrottled probing
+    check_rate_limit(f"token_verify:{ip_address or 'unknown'}", max_requests=10, window_minutes=15)
+
     clean_token = (raw_token or "").strip()
     if len(clean_token) < 16:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="رمز استعادة كلمة المرور غير صالح",
         )
-
-    if ip_address:
-        check_rate_limit(f"token_verify:{ip_address}", max_requests=10, window_minutes=15)
 
     token_digest = hash_reset_token(clean_token)
     record = db.query(PasswordResetToken).filter(PasswordResetToken.token_hash == token_digest).first()
@@ -202,10 +213,10 @@ def reset_password_with_token(
 
     # Validate new password
     clean_pwd = (new_password or "").strip()
-    if len(clean_pwd) < 6:
+    if len(clean_pwd) < 8:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="يجب ألا تقل كلمة المرور الجديدة عن 6 خانات",
+            detail="يجب ألا تقل كلمة المرور الجديدة عن 8 خانات",
         )
 
     user = record.user

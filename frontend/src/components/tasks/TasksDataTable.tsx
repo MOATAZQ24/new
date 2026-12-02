@@ -336,9 +336,16 @@ export function TasksDataTable({
                 <tr
                   key={task.id}
                   onClick={() => onSelectTask(task)}
-                  className={`group transition-colors cursor-pointer select-none ${
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectTask(task);
+                    }
+                  }}
+                  className={`group igos-row-interactive cursor-pointer select-none ${
                     isSelected
-                      ? "bg-primary/10 dark:bg-primary/20 border-r-4 border-r-primary"
+                      ? "bg-primary/10 dark:bg-primary/20 border-s-4 border-s-primary"
                       : "hover:bg-[var(--surface-2)] dark:hover:bg-slate-800/50"
                   }`}
                 >
@@ -423,7 +430,7 @@ export function TasksDataTable({
                     {getCountdownBadge(task)}
                   </td>
 
-                  {/* Action Menu Button */}
+                  {/* Action Menu Button (Hover reveal on desktop, always visible on touch) */}
                   <td className="p-3 text-center">
                     <button
                       type="button"
@@ -432,7 +439,7 @@ export function TasksDataTable({
                         e.stopPropagation();
                         onActionClick?.(task, e);
                       }}
-                      className="p-1 rounded-lg text-[var(--text-3)] hover:text-slate-700 dark:hover:text-slate-200 hover:bg-[var(--surface-2)] dark:hover:bg-slate-700 transition cursor-pointer"
+                      className="igos-hover-actions igos-btn p-1.5 rounded-lg text-[var(--text-3)] hover:text-[var(--text)] hover:bg-[var(--surface-2)] dark:hover:bg-slate-700 cursor-pointer"
                       title="خيارات إضافية"
                     >
                       <MoreHorizontal size={15} />

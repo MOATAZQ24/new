@@ -35,7 +35,16 @@ def execute(db, telegram_user_id, telegram_chat_id, action_str, ip_address=None)
         denied = required not in context.effective_permissions.get('tasks', [])
         try:
             task = db.query(Task).filter(Task.id == uuid.UUID(parts[2]), Task.company_id == context.company_id).populate_existing().with_for_update().first()
-            denied = denied or not task or (context.data_scope == 'Self' and task.assigned_to_id != context.employee.id)
+            is_owner = bool(task and task.assigned_to_id == context.employee.id)
+            is_participant = False
+            if task and not is_owner and len(parts) > 1 and parts[1] in ('claim', 'info'):
+                from app.models.task import TaskParticipant
+                is_participant = db.query(TaskParticipant).filter(
+                    TaskParticipant.task_id == task.id,
+                    TaskParticipant.employee_id == context.employee.id,
+                    TaskParticipant.status == 'active',
+                ).first() is not None
+            denied = denied or not task or (context.data_scope == 'Self' and not is_owner and not is_participant)
         except (ValueError, IndexError):
             denied = True
         if not denied and parts[1] in ('approve', 'rework') and not context.is_privileged:

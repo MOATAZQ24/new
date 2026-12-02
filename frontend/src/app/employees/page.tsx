@@ -18,6 +18,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { TableSkeleton } from "@/components/ui/TableSkeleton";
 import TelegramLinkingModal from "@/components/telegram/TelegramLinkingModal";
+import { EmployeeAccessPanel } from "@/components/employees/EmployeeAccessPanel";
 import { api, exportReportDownload } from "@/lib/api";
 import { useDebouncedValue } from "@/lib/useDebouncedValue";
 import { useAuth } from "@/context/AuthContext";
@@ -140,7 +141,7 @@ export default function EmployeesPage() {
   const [showAddUserModal, setShowAddUserModal] = useState(false);
   const [selectedEmp, setSelectedEmp] = useState<EmployeeRow | null>(null);
   const [empDetailsModal, setEmpDetailsModal] = useState(false);
-  const [detailsTab, setDetailsTab] = useState<"custody" | "tasks">("custody");
+  const [detailsTab, setDetailsTab] = useState<"custody" | "tasks" | "access">("custody");
   const [empTasks, setEmpTasks] = useState<EmployeeTaskItem[]>([]);
   const [showAssignTaskModal, setShowAssignTaskModal] = useState(false);
   const [showTelegramLinkModal, setShowTelegramLinkModal] = useState(false);
@@ -1749,6 +1750,18 @@ export default function EmployeesPage() {
               >
                 المهام والعمليات المسندة ({empTasks.length})
               </button>
+              {canManage && (
+                <button
+                  onClick={() => setDetailsTab("access")}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                    detailsTab === "access"
+                      ? "bg-[#123D32] text-white"
+                      : "text-[var(--text-2)] hover:bg-[var(--surface-2)]"
+                  }`}
+                >
+                  الصلاحيات و Telegram
+                </button>
+              )}
             </div>
 
             {detailsTab === "tasks" && canManage && (
@@ -1762,7 +1775,16 @@ export default function EmployeesPage() {
             )}
           </div>
 
-          {detailsTab === "custody" ? (
+          {detailsTab === "access" && selectedEmp ? (
+            <EmployeeAccessPanel
+              employeeId={selectedEmp.id}
+              employeeName={selectedEmp.full_name}
+              companyId={activeCompanyId || undefined}
+              onUpdated={() => {
+                void fetchEmployees();
+              }}
+            />
+          ) : detailsTab === "custody" ? (
             <div>
               {selectedEmp?.assigned_assets && selectedEmp.assigned_assets.length > 0 ? (
                 <div className="space-y-2 max-h-80 overflow-y-auto">

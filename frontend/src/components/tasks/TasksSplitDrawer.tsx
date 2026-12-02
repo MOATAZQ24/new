@@ -11,6 +11,8 @@
 import React, { useState, useEffect } from "react";
 import { TaskChecklistPanel } from "@/components/work-management/TaskChecklistPanel";
 import VoiceTaskPlayer from "@/components/tasks/VoiceTaskPlayer";
+import { TaskLifecyclePanel, type PendingChangeRequest } from "@/components/tasks/TaskLifecyclePanel";
+import { EntityChip } from "@/components/ui/EntityChip";
 import {
   X,
   Maximize2,
@@ -79,6 +81,7 @@ export interface SplitDrawerTask {
   comments?: SplitDrawerComment[];
   attachments?: SplitDrawerAttachment[] | string[] | null;
   attachments_count?: number;
+  pending_change_request?: PendingChangeRequest | null;
   activities?: {
     id: string;
     action: string;
@@ -98,6 +101,8 @@ interface TasksSplitDrawerProps {
   onCopyLink?: (taskId: string) => void;
   onAttachFile?: (taskId: string, file: File, advanceToNextStage?: boolean) => Promise<void> | void;
   uploadingAttachment?: boolean;
+  canManage?: boolean;
+  onRefresh?: () => void;
   className?: string;
 }
 
@@ -124,6 +129,8 @@ export function TasksSplitDrawer({
   onCopyLink,
   onAttachFile,
   uploadingAttachment = false,
+  canManage = false,
+  onRefresh,
   className = "",
 }: TasksSplitDrawerProps) {
   const [statusMenuOpen, setStatusMenuOpen] = useState(false);
@@ -204,6 +211,10 @@ export function TasksSplitDrawer({
     "In Progress": { label: "قيد التنفيذ", dot: "bg-blue-600" },
     "Submitted for Review": { label: "قيد المراجعة", dot: "bg-indigo-500" },
     Blocked: { label: "معلّق لوجود عائق", dot: "bg-rose-500" },
+    "On Hold": { label: "موقوفة مؤقتاً", dot: "bg-amber-500" },
+    Rejected: { label: "مرفوضة / اعتراض", dot: "bg-rose-600" },
+    Cancelled: { label: "ملغاة", dot: "bg-slate-400" },
+    Archived: { label: "مؤرشفة", dot: "bg-slate-500" },
     Completed: { label: "مكتملة", dot: "bg-sky-500" },
     "Approved / Completed": { label: "معتمدة ومكتملة", dot: "bg-sky-500" },
     Done: { label: "مكتملة", dot: "bg-sky-500" },
@@ -447,6 +458,28 @@ export function TasksSplitDrawer({
           <div className="text-[11px] text-[var(--text-3)] pt-1 border-t border-[var(--border)]">
             {effectiveDueDate ? `الموعد النهائي: ${formatArabicDateTime(effectiveDueDate)}` : "لم يتم تحديد موعد نهائي"}
           </div>
+          {(task.related_ticket_number || task.related_asset_name) && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border)]/60">
+              {task.related_ticket_number && (
+                <EntityChip
+                  kind="ticket"
+                  code={task.related_ticket_number}
+                  label="تذكرة مكتب المساعدة"
+                  subtitle="انقر للانتقال إلى سجل التذكرة المرتبطة بهذه المهمة"
+                  href="/tickets"
+                />
+              )}
+              {task.related_asset_name && (
+                <EntityChip
+                  kind="asset"
+                  code="ASSET"
+                  label={task.related_asset_name}
+                  subtitle="الأصل التقني المرتبط بهذه المهمة"
+                  href="/assets"
+                />
+              )}
+            </div>
+          )}
         </div>
 
         {/* 4. Metadata Details Grid */}
@@ -502,28 +535,42 @@ export function TasksSplitDrawer({
             </span>
           </div>
 
-          {/* تاريخ الإسناد */}
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-3)] flex items-center gap-1.5">
-              <Calendar size={14} />
-              <span>تاريخ الإنشاء</span>
-            </span>
-            <span className="font-semibold text-[var(--text)]">
-              {formatArabicDateTime(task.created_at)}
-            </span>
-          </div>
-
-          {/* الإدارة / القسم */}
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-3)] flex items-center gap-1.5">
-              <Building size={14} />
-              <span>الفريق / الإدارة</span>
-            </span>
-            <span className="font-semibold text-[var(--text)]">
-              {task.team_name || task.department || "تقنية المعلومات"}
-            </span>
-          </div>
+          {/* تفاصيل إضافية (Progressive Disclosure) */}
+          <details className="pt-1 border-t border-[var(--border)]/60">
+            <summary className="text-[11px] font-bold text-[var(--text-3)] hover:text-[var(--text)] cursor-pointer select-none">
+              تفاصيل إضافية (تاريخ الإنشاء والإدارة)
+            </summary>
+            <div className="mt-2 space-y-2 igos-fade-in">
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-3)] flex items-center gap-1.5">
+                  <Calendar size={14} />
+                  <span>تاريخ الإنشاء</span>
+                </span>
+                <span className="font-semibold text-[var(--text)]">
+                  {formatArabicDateTime(task.created_at)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-[var(--text-3)] flex items-center gap-1.5">
+                  <Building size={14} />
+                  <span>الفريق / الإدارة</span>
+                </span>
+                <span className="font-semibold text-[var(--text)]">
+                  {task.team_name || task.department || "تقنية المعلومات"}
+                </span>
+              </div>
+            </div>
+          </details>
         </div>
+
+        {/* 4.5 Task Lifecycle Governance Panel (Change Requests, Objections, Structured Rework, Archival) */}
+        <TaskLifecyclePanel
+          taskId={task.id}
+          status={task.status}
+          canManage={Boolean(canManage)}
+          pendingChangeRequest={task.pending_change_request}
+          onRefresh={() => onRefresh?.()}
+        />
 
         {/* 5. Real Voice Note & Attachments Section */}
         <div className="space-y-2.5">

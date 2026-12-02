@@ -147,8 +147,13 @@ def test_telegram_connection(bot_token: str) -> Dict[str, Any]:
         return {"success": False, "message": f"تعذر الاتصال بـ Telegram API: {str(e)}"}
 
 
-def send_telegram_direct_message(bot_token: str, chat_id: str, text: str) -> Dict[str, Any]:
-    """Send an immediate test notification message to a specific chat ID."""
+def send_telegram_direct_message(
+    bot_token: str,
+    chat_id: str,
+    text: str,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Send an immediate notification message to a specific chat ID with optional inline keyboard."""
     clean_token = bot_token.strip()
     clean_chat = str(chat_id).strip()
 
@@ -158,11 +163,13 @@ def send_telegram_direct_message(bot_token: str, chat_id: str, text: str) -> Dic
         return {"success": False, "message": "معرّف Chat ID مفقود"}
 
     url = f"https://api.telegram.org/bot{clean_token}/sendMessage"
-    payload = {
+    payload: Dict[str, Any] = {
         "chat_id": clean_chat,
         "text": text,
         "parse_mode": "HTML",
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -225,6 +232,126 @@ def send_telegram_direct_message(bot_token: str, chat_id: str, text: str) -> Dic
         return {"success": False, "message": f"خطأ في إرسال تليجرام ({e.code}): {desc}"}
     except Exception as e:
         return {"success": False, "message": f"تعذر إرسال الإشعار: {str(e)}"}
+
+
+def send_telegram_file(
+    bot_token: str,
+    chat_id: str,
+    file_path: str,
+    filename: Optional[str] = None,
+    is_image: bool = False,
+    caption: Optional[str] = None,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Send a local image (sendPhoto) or document (sendDocument) to a Telegram chat."""
+    clean_token = bot_token.strip()
+    clean_chat = str(chat_id).strip()
+    if not clean_token or not clean_chat or not os.path.isfile(file_path):
+        return {"ok": False, "error": "ملف المرفق غير موجود أو بيانات تليجرام ناقصة"}
+
+    display_name = os.path.basename(filename or file_path)
+    _, ext = os.path.splitext(file_path.lower())
+    use_photo = is_image or ext in {".png", ".jpg", ".jpeg", ".webp"}
+    endpoint = "sendPhoto" if use_photo else "sendDocument"
+    field_name = "photo" if use_photo else "document"
+
+    boundary = "----WebKitFormBoundary" + uuid.uuid4().hex
+    body = bytearray()
+
+    def _add(name: str, val: str):
+        body.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'.encode("utf-8"))
+
+    _add("chat_id", clean_chat)
+    if caption:
+        _add("caption", caption[:1024])
+        _add("parse_mode", "HTML")
+    if reply_markup:
+        _add("reply_markup", json.dumps(reply_markup))
+
+    try:
+        with open(file_path, "rb") as f:
+            file_bytes = f.read()
+        mime_map = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif", ".pdf": "application/pdf",
+            ".zip": "application/zip", ".txt": "text/plain", ".csv": "text/csv",
+        }
+        ctype = mime_map.get(ext, "application/octet-stream")
+        body.extend(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{field_name}"; filename="{display_name}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n".encode("utf-8")
+        )
+        body.extend(file_bytes)
+        body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{clean_token}/{endpoint}",
+            data=bytes(body),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "User-Agent": "InvestorGateOS/1.0"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if data.get("ok"):
+                return {"ok": True, "method": endpoint, "message_id": (data.get("result") or {}).get("message_id")}
+            return {"ok": False, "method": endpoint, "description": data.get("description")}
+    except Exception as ex:
+        logger.warning("Failed to send Telegram attachment %s via %s: %s", display_name, endpoint, ex)
+        return {"ok": False, "method": endpoint, "error": str(ex)}
+
+
+def _resolve_local_attachment_path(company_id: Any, att: Any) -> Tuple[Optional[str], str, bool]:
+    """Resolve a task attachment dict/string to its local path inside uploads/task_attachments."""
+    if isinstance(att, dict):
+        raw_url = str(att.get("filename") or att.get("url") or "")
+        orig_name = str(att.get("name") or os.path.basename(raw_url) or "attachment")
+        is_img = bool(att.get("is_image"))
+    else:
+        raw_url = str(att or "")
+        orig_name = os.path.basename(raw_url) or "attachment"
+        is_img = False
+    clean_fn = os.path.basename(raw_url)
+    if not clean_fn:
+        return None, orig_name, is_img
+    att_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads", "task_attachments"))
+    cand = os.path.join(att_root, str(company_id), clean_fn)
+    if os.path.isfile(cand):
+        return cand, orig_name, is_img
+    # Fallback scan if superadmin uploaded under another company folder
+    if os.path.isdir(att_root):
+        for sub in os.listdir(att_root):
+            alt = os.path.join(att_root, sub, clean_fn)
+            if os.path.isfile(alt):
+                return alt, orig_name, is_img
+    return None, orig_name, is_img
+
+
+def send_task_attachments_to_telegram(
+    bot_token: str,
+    chat_id: str,
+    company_id: Any,
+    attachments: Any,
+    task_title: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Send all local task attachments (photos/documents) to Telegram right after the task card."""
+    if not bot_token or not chat_id or not isinstance(attachments, list):
+        return []
+    results: List[Dict[str, Any]] = []
+    for att in attachments[:10]:
+        local_path, orig_name, is_img = _resolve_local_attachment_path(company_id, att)
+        if not local_path:
+            continue
+        cap = f"📎 <b>{orig_name}</b>" + (f"\n📌 {task_title}" if task_title else "")
+        res = send_telegram_file(
+            bot_token=bot_token,
+            chat_id=chat_id,
+            file_path=local_path,
+            filename=orig_name,
+            is_image=is_img,
+            caption=cap,
+        )
+        results.append({"name": orig_name, **res})
+    return results
 
 
 def send_telegram_unified_voice_message(
@@ -989,6 +1116,10 @@ def format_task_notification(task: Task, event_type: str, company_name: str) -> 
     if getattr(task, "is_voice_task", False):
         body_lines.append("🎙️ <i>ملاحظة: التسجيل الصوتي مرفق مع الإشعار أدناه، ويمكنك أيضاً الاستماع إليه وإدارة المهمة من خلال منصة Investor Gate OS.</i>")
 
+    att_list = getattr(task, "attachments", None) or []
+    if isinstance(att_list, list) and len(att_list) > 0:
+        body_lines.append(f"📎 <b>المرفقات:</b> {len(att_list)} ملف/صورة مرفقة مع هذه المهمة أدناه")
+
     body_lines.append("\n<i>نظام Investor Gate لإدارة العمليات التقنية</i>")
     message_text = "\n".join(body_lines)
 
@@ -1056,6 +1187,7 @@ def enqueue_task_notification(
             "is_voice_task": bool(getattr(task, "is_voice_task", False)),
             "voice_note_url": getattr(task, "voice_note_url", None),
             "voice_note_duration": getattr(task, "voice_note_duration", 0),
+            "attachments": list(getattr(task, "attachments", None) or []) if isinstance(getattr(task, "attachments", None), list) else [],
             **(extra_payload or {}),
         }
 
@@ -1173,7 +1305,14 @@ def dispatch_outbox_notifications(
                 item.status = "Sent"
                 item.sent_at = datetime.utcnow()
                 item.last_error = None
-                item.payload = {**(item.payload or {}), "telegram_api_result": unified_res}
+                att_results = send_task_attachments_to_telegram(
+                    bot_token=bot_token,
+                    chat_id=item.recipient_chat_id,
+                    company_id=item.company_id,
+                    attachments=(item.payload or {}).get("attachments"),
+                    task_title=(item.payload or {}).get("task_title"),
+                )
+                item.payload = {**(item.payload or {}), "telegram_api_result": unified_res, "attachments_delivery": att_results}
                 sent += 1
                 db.add(IntegrationLog(
                     company_id=item.company_id,
@@ -1216,6 +1355,15 @@ def dispatch_outbox_notifications(
                     item.sent_at = datetime.utcnow()
                     item.last_error = None
                     sent += 1
+                    att_results = send_task_attachments_to_telegram(
+                        bot_token=bot_token,
+                        chat_id=item.recipient_chat_id,
+                        company_id=item.company_id,
+                        attachments=(item.payload or {}).get("attachments"),
+                        task_title=(item.payload or {}).get("task_title"),
+                    )
+                    if att_results:
+                        api_result["attachments_delivery"] = att_results
                 else:
                     item.retry_count += 1
                     item.last_error = f"Telegram API returned status {resp.status}, ok={api_result['ok']}"
@@ -2046,6 +2194,45 @@ def _execute_bot_action_legacy(
             "message": guide_text,
         }
 
+    # Handle announcement read acknowledgement ('ann:ack:<broadcast_group_id>')
+    if prefix == "ann" and action_name == "ack" and target_id_str:
+        try:
+            group_uuid = uuid.UUID(target_id_str)
+        except ValueError:
+            return {"success": False, "status": "Failed", "message": "معرف التعميم غير صالح"}
+        now_utc = datetime.utcnow()
+        notif = None
+        if link.user_id:
+            notif = (
+                db.query(Notification)
+                .filter(
+                    Notification.company_id == company_id,
+                    Notification.recipient_user_id == link.user_id,
+                    Notification.related_record_type == "announcement",
+                    Notification.related_record_id == group_uuid,
+                )
+                .first()
+            )
+            if notif and not notif.read_at:
+                notif.read_at = now_utc
+        db.add(TelegramActionLog(
+            company_id=company_id,
+            telegram_user_id=clean_user_id,
+            telegram_chat_id=str(telegram_chat_id) if telegram_chat_id else link.telegram_chat_id,
+            action="announcement_ack",
+            status="Success",
+            details={"broadcast_group_id": str(group_uuid), "employee_id": str(emp_id)},
+            ip_address=ip_address,
+        ))
+        db.commit()
+        ts_label = now_utc.strftime("%H:%M")
+        return {
+            "success": True,
+            "status": "Success",
+            "message": f"✅ شكراً لك يا {emp_name}، تم تسجيل اطلاعك وإقرارك بالعلم بالتعميم ({ts_label} UTC).",
+            "reply_markup": {"inline_keyboard": [[{"text": f"✓ تم تأكيد اطلاعك ({ts_label})", "callback_data": "cmd:main_menu"}]]},
+        }
+
     # If action references a specific task
     if not target_id_str:
         return {
@@ -2090,9 +2277,17 @@ def _execute_bot_action_legacy(
             "message": "⛔ غير مصرح لك بالوصول لمهام منشأة أخرى.",
         }
 
-    # 4. Enforce Task Ownership & RBAC
+    # 4. Enforce Task Ownership, Participant Claiming & RBAC
+    from app.models.task import TaskParticipant
+
     is_assignee = (task.assigned_to_id == emp_id)
-    if not is_assignee and not is_privileged:
+    is_participant = db.query(TaskParticipant).filter(
+        TaskParticipant.task_id == task.id,
+        TaskParticipant.employee_id == emp_id,
+        TaskParticipant.status == "active",
+    ).first() is not None
+
+    if not is_assignee and not is_privileged and not (is_participant and action_name in ("info", "claim")):
         db.add(TelegramActionLog(
             company_id=company_id,
             telegram_user_id=clean_user_id,
@@ -2116,7 +2311,31 @@ def _execute_bot_action_legacy(
     response_msg = ""
     custom_reply_markup = None
 
-    if action_name == "info":
+    if action_name == "claim":
+        if task.status not in ("Assigned", "To Do", "Draft", "New"):
+            current_owner = task.assigned_to.full_name if task.assigned_to else "أحد الزملاء"
+            response_msg = f"🔒 تم استلام هذه المهمة مسبقاً بواسطة: <b>{current_owner}</b> (الحالة: {task.status})."
+            custom_reply_markup = task_keyboard(task, can_act=(task.assigned_to_id == emp_id), can_manage=is_privileged)
+        else:
+            now_utc = datetime.utcnow()
+            task.assigned_to_id = emp_id
+            if link.user_id:
+                task.assignee_id = link.user_id
+            task.status = "Accepted"
+            task.accepted_at = now_utc
+            task.acknowledged_at = task.acknowledged_at or now_utc
+            # Promote claiming participant to accountable
+            db.query(TaskParticipant).filter(TaskParticipant.task_id == task.id).update({"role_type": "collaborator"})
+            part_row = db.query(TaskParticipant).filter(
+                TaskParticipant.task_id == task.id, TaskParticipant.employee_id == emp_id
+            ).first()
+            if part_row:
+                part_row.role_type = "accountable"
+            db.commit()
+            response_msg = f"✋ تم استلام المهمة <b>{task.title}</b> باسمك يا {emp_name} وبدء العمل عليها."
+            custom_reply_markup = task_keyboard(task, can_act=True, can_manage=is_privileged)
+
+    elif action_name == "info":
         due_str = task.due_date.strftime("%Y-%m-%d") if task.due_date else "غير محدد"
         ack_str = f"تم الاستلام ({task.acknowledged_at.strftime('%Y-%m-%d %H:%M')})" if getattr(task, "acknowledged_at", None) else "بانتظار الاستلام"
         response_msg = (

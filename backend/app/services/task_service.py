@@ -141,20 +141,71 @@ def is_manager_or_admin(user: User, db: Session, company_id: uuid.UUID) -> bool:
     return any(r in ["Super Admin", "Company Admin", "IT Manager"] for r in roles)
 
 
+def can_manage_task(user: User, task: Task, db: Session) -> bool:
+    """Check if `user` has managerial authority over `task`:
+    - Tenant managers/admins (Super Admin, Company Admin, IT Manager), OR
+    - Data-derived Team Managers (`ctx.is_team_scope`) when `task.assigned_to_id` is in their direct reports (`ctx.team_employee_ids`), OR
+    - The task creator/assigner (`task.assigned_by_id == user.id`) when assigned to someone else.
+    """
+    if is_manager_or_admin(user, db, task.company_id):
+        return True
+    from app.core.scope import resolve_scope_context
+
+    ctx = resolve_scope_context(db, user, task.company_id)
+    if task.assigned_to_id and task.assigned_to_id in ctx.team_employee_ids:
+        return True
+    if task.assigned_by_id and str(task.assigned_by_id) == str(user.id):
+        if not user.employee_id or str(task.assigned_to_id) != str(user.employee_id):
+            return True
+    return False
+
+
 def is_task_assignee(task: Task, user: User) -> bool:
-    """Check if the given user is the assigned employee on the task."""
+    """Check if the given user is the assigned employee or user on the task."""
+    if task.assignee_id and str(task.assignee_id) == str(user.id):
+        return True
     if not task.assigned_to_id or not user.employee_id:
         return False
     return str(task.assigned_to_id) == str(user.employee_id)
 
 
-def assert_task_access(task: Task, user: User, active_company_id: uuid.UUID) -> None:
-    """Ensure multi-company data isolation."""
+def is_task_participant(task: Task, user: User) -> bool:
+    """Check if the given user is a collaborator/participant on the task."""
+    if not user.employee_id:
+        return False
+    return any(
+        str(p.employee_id) == str(user.employee_id)
+        for p in (getattr(task, "participants", None) or [])
+    )
+
+
+def _resolve_creator_employee_id(db: Session, task: Task, actor: User) -> Optional[uuid.UUID]:
+    """Resolve the task creator's employee_id for Telegram notifications when distinct from actor."""
+    if not task.assigned_by_id or str(task.assigned_by_id) == str(actor.id):
+        return None
+    creator = db.query(User).filter(User.id == task.assigned_by_id).first()
+    if creator and creator.employee_id and str(creator.employee_id) != str(task.assigned_to_id):
+        return creator.employee_id
+    return None
+
+
+def assert_task_access(
+    task: Task,
+    user: User,
+    active_company_id: uuid.UUID,
+    db: Optional[Session] = None,
+) -> None:
+    """Ensure multi-company data isolation and server-side {self, team, tenant} scope."""
     if not user.is_superadmin and task.company_id != active_company_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="ليس لديك صلاحية الوصول إلى هذه المهمة ضمن الشركة النشطة",
         )
+    if db is not None:
+        from app.core.scope import assert_record_scope, resolve_scope_context
+
+        ctx = resolve_scope_context(db, user, task.company_id if user.is_superadmin else active_company_id)
+        assert_record_scope(db, task, ctx, "ليس لديك صلاحية الوصول إلى هذه المهمة")
 
 
 def validate_transition(task: Task, target_status: str, user: User, db: Session) -> str:
@@ -190,7 +241,7 @@ def validate_transition(task: Task, target_status: str, user: User, db: Session)
 
 def accept_task(task: Task, user: User, db: Session) -> Task:
     """Assignee formally accepts the task."""
-    is_mgr = is_manager_or_admin(user, db, task.company_id)
+    is_mgr = can_manage_task(user, task, db)
     is_assignee = is_task_assignee(task, user)
 
     if not (is_assignee or is_mgr):
@@ -203,6 +254,8 @@ def accept_task(task: Task, user: User, db: Session) -> Task:
 
     task.status = TASK_STATUS_ACCEPTED
     task.accepted_at = datetime.utcnow()
+    if not task.acknowledged_at:
+        task.acknowledged_at = task.accepted_at
     db.commit()
 
     # Notify assigner
@@ -219,8 +272,10 @@ def accept_task(task: Task, user: User, db: Session) -> Task:
         )
 
     try:
-        enqueue_task_notification(db=db, task=task, event_type="task.accepted")
-        db.commit()
+        creator_emp_id = _resolve_creator_employee_id(db, task, user)
+        if creator_emp_id:
+            enqueue_task_notification(db=db, task=task, event_type="task.accepted", target_employee_id=creator_emp_id)
+            db.commit()
     except Exception:
         pass
 
@@ -238,7 +293,7 @@ def accept_task(task: Task, user: User, db: Session) -> Task:
 
 def start_task(task: Task, user: User, db: Session) -> Task:
     """Start working on the task (moves to In Progress)."""
-    is_mgr = is_manager_or_admin(user, db, task.company_id)
+    is_mgr = can_manage_task(user, task, db)
     is_assignee = is_task_assignee(task, user)
 
     if not (is_assignee or is_mgr):
@@ -252,6 +307,8 @@ def start_task(task: Task, user: User, db: Session) -> Task:
     task.status = TASK_STATUS_IN_PROGRESS
     if not task.start_date:
         task.start_date = datetime.utcnow().date()
+    if not task.acknowledged_at:
+        task.acknowledged_at = datetime.utcnow()
     db.commit()
 
     try:
@@ -274,6 +331,14 @@ def start_task(task: Task, user: User, db: Session) -> Task:
 
 def block_task(task: Task, blocker_reason: str, user: User, db: Session) -> Task:
     """Pause task with an explicit blocker reason."""
+    is_mgr = can_manage_task(user, task, db)
+    is_assignee = is_task_assignee(task, user) or is_task_participant(task, user)
+    if not (is_assignee or is_mgr):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="فقط الموظف المسندة إليه المهمة أو المسؤول يمكنه تعليق المهمة",
+        )
+
     reason = (blocker_reason or "").strip()
     if not reason:
         raise HTTPException(
@@ -312,7 +377,14 @@ def block_task(task: Task, blocker_reason: str, user: User, db: Session) -> Task
         )
 
     try:
-        enqueue_task_notification(db=db, task=task, event_type="task.blocked", custom_message=f"⚠️ المهمة معلقة: {reason}")
+        creator_emp_id = _resolve_creator_employee_id(db, task, user)
+        enqueue_task_notification(
+            db=db,
+            task=task,
+            event_type="task.blocked",
+            target_employee_id=creator_emp_id,
+            custom_message=f"⚠️ المهمة معلقة: {reason}",
+        )
         db.commit()
     except Exception:
         pass
@@ -331,6 +403,14 @@ def block_task(task: Task, blocker_reason: str, user: User, db: Session) -> Task
 
 def unblock_task(task: Task, user: User, db: Session) -> Task:
     """Remove blocker and resume task into In Progress."""
+    is_mgr = can_manage_task(user, task, db)
+    is_assignee = is_task_assignee(task, user) or is_task_participant(task, user)
+    if not (is_assignee or is_mgr):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="فقط الموظف المسندة إليه المهمة أو المسؤول يمكنه إزالة المعوق واستئناف المهمة",
+        )
+
     validate_transition(task, TASK_STATUS_IN_PROGRESS, user, db)
 
     old_reason = task.blocker_reason
@@ -367,7 +447,7 @@ def unblock_task(task: Task, user: User, db: Session) -> Task:
 
 def reject_task(task: Task, reason: Optional[str], user: User, db: Session) -> Task:
     """Assignee employee or manager rejects the task with a reason."""
-    is_mgr = is_manager_or_admin(user, db, task.company_id)
+    is_mgr = can_manage_task(user, task, db)
     is_assignee = is_task_assignee(task, user)
 
     if not (is_assignee or is_mgr):
@@ -405,7 +485,14 @@ def reject_task(task: Task, reason: Optional[str], user: User, db: Session) -> T
         )
 
     try:
-        enqueue_task_notification(db=db, task=task, event_type="task.rejected", custom_message=f"❌ تم رفض المهمة: {task.title}. السبب: {clean_reason}")
+        creator_emp_id = _resolve_creator_employee_id(db, task, user)
+        enqueue_task_notification(
+            db=db,
+            task=task,
+            event_type="task.rejected",
+            target_employee_id=creator_emp_id,
+            custom_message=f"❌ تم رفض المهمة: {task.title}. السبب: {clean_reason}",
+        )
         db.commit()
     except Exception:
         pass
@@ -424,7 +511,7 @@ def reject_task(task: Task, reason: Optional[str], user: User, db: Session) -> T
 
 def submit_for_review(task: Task, notes: Optional[str], user: User, db: Session) -> Task:
     """Employee submits task for review and managerial approval."""
-    is_mgr = is_manager_or_admin(user, db, task.company_id)
+    is_mgr = can_manage_task(user, task, db)
     is_assignee = is_task_assignee(task, user)
 
     if not (is_assignee or is_mgr):
@@ -464,7 +551,14 @@ def submit_for_review(task: Task, notes: Optional[str], user: User, db: Session)
         )
 
     try:
-        enqueue_task_notification(db=db, task=task, event_type="task.submitted", custom_message=f"📋 تم رفع المهمة للمراجعة: {task.title}")
+        creator_emp_id = _resolve_creator_employee_id(db, task, user)
+        enqueue_task_notification(
+            db=db,
+            task=task,
+            event_type="task.submitted",
+            target_employee_id=creator_emp_id,
+            custom_message=f"📋 تم رفع المهمة للمراجعة: {task.title}",
+        )
         db.commit()
     except Exception:
         pass
@@ -485,11 +579,11 @@ def approve_task(task: Task, review_notes: Optional[str], reviewer: User, db: Se
     """Manager approves and officially marks the task as Completed.
     Separation of duties: An assignee cannot approve their own submission unless they are a Super Admin or Manager.
     """
-    is_mgr = is_manager_or_admin(reviewer, db, task.company_id)
-    if not is_mgr:
+    is_mgr = can_manage_task(reviewer, task, db)
+    if not is_mgr or (is_task_assignee(task, reviewer) and not is_manager_or_admin(reviewer, db, task.company_id)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="اعتماد وإتمام المهمة يتطلب صلاحية إدارية (مدير النظام أو مدير تقنية المعلومات)",
+            detail="اعتماد وإتمام المهمة يتطلب صلاحية إدارية (المدير المباشر أو مدير تقنية المعلومات أو مدير النظام)",
         )
 
     validate_transition(task, TASK_STATUS_COMPLETED, reviewer, db)
@@ -544,11 +638,11 @@ def approve_task(task: Task, review_notes: Optional[str], reviewer: User, db: Se
 
 def rework_task(task: Task, rework_notes: str, reviewer: User, db: Session) -> Task:
     """Reviewer rejects submission and sends task back with required rework instructions."""
-    is_mgr = is_manager_or_admin(reviewer, db, task.company_id)
-    if not is_mgr:
+    is_mgr = can_manage_task(reviewer, task, db)
+    if not is_mgr or (is_task_assignee(task, reviewer) and not is_manager_or_admin(reviewer, db, task.company_id)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="طلب التعديل وإعادة العمل يتطلب صلاحية إدارية (مدير النظام أو مدير تقنية المعلومات)",
+            detail="طلب التعديل وإعادة العمل يتطلب صلاحية إدارية (المدير المباشر أو مدير تقنية المعلومات أو مدير النظام)",
         )
 
     notes = (rework_notes or "").strip()
