@@ -15,6 +15,7 @@ import { TableSkeleton } from "@/components/ui/TableSkeleton";
 import { EmptyState } from "@/components/ui/EmptyState";
 import Modal from "@/components/ui/Modal";
 import { PriorityBadge } from "@/components/ui/Badge";
+import { EntityChip } from "@/components/ui/EntityChip";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/context/ToastContext";
@@ -123,8 +124,26 @@ export default function UnifiedRequestCenterPage() {
   const { currentCompany } = useAuth();
   const toast = useToast();
 
-  const [tab, setTab] = useState<TabKey>("my_requests");
-  const [typeFilter, setTypeFilter] = useState("");
+  const [tab, setTab] = useState<TabKey>(() => {
+    if (typeof window !== "undefined") {
+      const saved = window.sessionStorage.getItem("igos_requests_tab") as TabKey | null;
+      if (saved) return saved;
+    }
+    return "my_requests";
+  });
+  const [typeFilter, setTypeFilter] = useState(() => {
+    if (typeof window !== "undefined") {
+      return window.sessionStorage.getItem("igos_requests_type") || "";
+    }
+    return "";
+  });
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.sessionStorage.setItem("igos_requests_tab", tab);
+      window.sessionStorage.setItem("igos_requests_type", typeFilter);
+    }
+  }, [tab, typeFilter]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<RequestsResponse | null>(null);
@@ -406,6 +425,15 @@ export default function UnifiedRequestCenterPage() {
                       )}
                       {typeof item.payload?.proposed_due_date === "string" && (
                         <span>الموعد المقترح: <strong className="text-[var(--text)]">{item.payload.proposed_due_date}</strong></span>
+                      )}
+                      {item.target_task_id && (
+                        <EntityChip
+                          kind="task"
+                          code={`TASK-${item.target_task_id.slice(0, 6).toUpperCase()}`}
+                          label="المهمة المرتبطة"
+                          subtitle="فتح صفحة المهام لمعاينة تفاصيل المهمة المرتبطة بهذا الطلب"
+                          href="/tasks"
+                        />
                       )}
                     </div>
 

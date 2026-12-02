@@ -12,6 +12,7 @@ import React, { useState, useEffect } from "react";
 import { TaskChecklistPanel } from "@/components/work-management/TaskChecklistPanel";
 import VoiceTaskPlayer from "@/components/tasks/VoiceTaskPlayer";
 import { TaskLifecyclePanel, type PendingChangeRequest } from "@/components/tasks/TaskLifecyclePanel";
+import { EntityChip } from "@/components/ui/EntityChip";
 import {
   X,
   Maximize2,
@@ -457,6 +458,28 @@ export function TasksSplitDrawer({
           <div className="text-[11px] text-[var(--text-3)] pt-1 border-t border-[var(--border)]">
             {effectiveDueDate ? `الموعد النهائي: ${formatArabicDateTime(effectiveDueDate)}` : "لم يتم تحديد موعد نهائي"}
           </div>
+          {(task.related_ticket_number || task.related_asset_name) && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border)]/60">
+              {task.related_ticket_number && (
+                <EntityChip
+                  kind="ticket"
+                  code={task.related_ticket_number}
+                  label="تذكرة مكتب المساعدة"
+                  subtitle="انقر للانتقال إلى سجل التذكرة المرتبطة بهذه المهمة"
+                  href="/tickets"
+                />
+              )}
+              {task.related_asset_name && (
+                <EntityChip
+                  kind="asset"
+                  code="ASSET"
+                  label={task.related_asset_name}
+                  subtitle="الأصل التقني المرتبط بهذه المهمة"
+                  href="/assets"
+                />
+              )}
+            </div>
+          )}
         </div>
 
         {/* 4. Metadata Details Grid */}
