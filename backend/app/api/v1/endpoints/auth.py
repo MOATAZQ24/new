@@ -146,7 +146,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         "active_company_id": active_company_id,
         "employee_id": str(user.employee_id) if user.employee_id else None,
         "full_name": full_name,
-        "token": session.session_token,
+        "token": getattr(session, "_raw_token", None),
     }
 
     return success_response(data={"user": user_info}, message="تم تسجيل الدخول بنجاح")

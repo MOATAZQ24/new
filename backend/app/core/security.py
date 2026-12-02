@@ -4,6 +4,7 @@
 # Attribution Framework: IGOS Developer Attribution & Provenance Framework (IGOS-DAPF)
 # ==============================================================================
 
+import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
@@ -36,10 +37,17 @@ def generate_session_token() -> str:
     return secrets.token_urlsafe(64)
 
 
+def hash_session_token(raw_token: str) -> str:
+    """Compute SHA-256 digest of a session token for database persistence."""
+    digest = hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
 def create_session(
     db: Session, user_id: uuid.UUID, request: Request, response: Response
 ) -> UserSession:
-    token = generate_session_token()
+    raw_token = generate_session_token()
+    token_hash = hash_session_token(raw_token)
     expires_at = datetime.utcnow() + timedelta(hours=settings.SESSION_EXPIRE_HOURS)
 
     ip = request.client.host if request.client else "unknown"
@@ -47,7 +55,7 @@ def create_session(
 
     session = UserSession(
         user_id=user_id,
-        session_token=token,
+        session_token=token_hash,
         expires_at=expires_at,
         ip_address=ip,
         user_agent=ua,
@@ -56,14 +64,16 @@ def create_session(
     db.add(session)
     db.commit()
     db.refresh(session)
+    # Expose raw token only in-memory for the login response; DB holds only SHA-256 hash
+    session._raw_token = raw_token
 
     # Set secure HttpOnly session cookie
     response.set_cookie(
         key="session_token",
-        value=token,
+        value=raw_token,
         httponly=True,
         secure=settings.SESSION_COOKIE_SECURE,
-        samesite="lax",
+        samesite=settings.SESSION_COOKIE_SAMESITE,
         max_age=settings.SESSION_EXPIRE_HOURS * 3600,
         path="/",
     )
@@ -72,25 +82,35 @@ def create_session(
 
 
 def invalidate_session(db: Session, token: str, response: Response):
-    session = db.query(UserSession).filter(UserSession.session_token == token).first()
-    if session:
-        session.is_active = False
+    token_hash = hash_session_token(token)
+    sessions = (
+        db.query(UserSession)
+        .filter(UserSession.session_token.in_([token_hash, token]))
+        .all()
+    )
+    if sessions:
+        for s in sessions:
+            s.is_active = False
         db.commit()
 
-    response.delete_cookie(key="session_token", path="/")
+    response.delete_cookie(
+        key="session_token",
+        path="/",
+        httponly=True,
+        secure=settings.SESSION_COOKIE_SECURE,
+        samesite=settings.SESSION_COOKIE_SAMESITE,
+    )
 
 
 def get_current_user(
     request: Request, db: Session = Depends(get_db)
 ) -> User:
-    # Check Cookie first, then Authorization: Bearer header, then query token for media streaming
+    # Accept HttpOnly Cookie or Authorization: Bearer header only (URL ?token= disabled)
     token = request.cookies.get("session_token")
     if not token:
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):
             token = auth_header[7:]
-    if not token:
-        token = request.query_params.get("token")
 
     if not token:
         raise HTTPException(
@@ -99,10 +119,11 @@ def get_current_user(
         )
 
     now = datetime.utcnow()
+    token_hash = hash_session_token(token)
     session = (
         db.query(UserSession)
         .filter(
-            UserSession.session_token == token,
+            UserSession.session_token == token_hash,
             UserSession.is_active == True,
             UserSession.expires_at > now,
         )

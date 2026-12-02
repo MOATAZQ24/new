@@ -5,9 +5,12 @@
 # ==============================================================================
 
 import logging
+import re
+from urllib.parse import urlparse
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.core.config import settings
@@ -43,10 +46,59 @@ app.add_middleware(
     allow_origins=settings.cors_origins_list,
     allow_origin_regex=settings.cors_origin_regex,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-Company-ID",
+        "X-CSRF-Token",
+        "Idempotency-Key",
+        "Accept",
+        "Origin",
+        "X-Requested-With",
+    ],
 )
 app.add_middleware(TelemetryMiddleware)
+
+
+def _is_origin_allowed(origin: str) -> bool:
+    clean = (origin or "").strip().rstrip("/")
+    if not clean:
+        return False
+    allowed = [o.strip().rstrip("/") for o in settings.cors_origins_list]
+    if clean in allowed:
+        return True
+    if settings.cors_origin_regex and re.match(settings.cors_origin_regex, clean):
+        return True
+    return False
+
+
+@app.middleware("http")
+async def csrf_and_security_headers_middleware(request: Request, call_next):
+    # Defense-in-depth CSRF Origin/Referer verification for cookie-authenticated mutations
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.cookies.get("session_token"):
+        origin = request.headers.get("origin")
+        referer = request.headers.get("referer")
+        check_origin = origin
+        if not check_origin and referer:
+            parsed = urlparse(referer)
+            if parsed.scheme and parsed.netloc:
+                check_origin = f"{parsed.scheme}://{parsed.netloc}"
+
+        if check_origin:
+            host = request.headers.get("host", "")
+            same_host = host and urlparse(check_origin).netloc.lower() == host.lower()
+            if not same_host and not _is_origin_allowed(check_origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "تم رفض الطلب لعدم تطابق مصدر الحماية (CSRF Origin Check Failed)"},
+                )
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 app.include_router(api_router, prefix="/api")
 

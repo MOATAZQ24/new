@@ -63,7 +63,10 @@ class Settings(BaseSettings):
     APP_NAME: str = "Investor Gate IT Operations Management System"
     APP_VERSION: str = _get_version()
     ENVIRONMENT: str = os.getenv("ENVIRONMENT", os.getenv("ENV", "development"))
-    DEBUG: bool = os.getenv("DEBUG", "true").lower() in ("true", "1", "yes")
+    DEBUG: bool = os.getenv(
+        "DEBUG",
+        "false" if os.getenv("ENVIRONMENT", os.getenv("ENV", "development")).strip().lower() == "production" else "true",
+    ).lower() in ("true", "1", "yes")
 
     # Database: Supports PostgreSQL and SQLite
     DATABASE_URL: str = os.getenv(
@@ -109,6 +112,10 @@ class Settings(BaseSettings):
             if key in INSECURE_SECRET_KEYS or key_hash in _INSECURE_SECRET_SHA256 or len(key) < 32:
                 raise RuntimeError(
                     "FATAL: Production startup aborted — SECRET_KEY is missing, default, or shorter than 32 characters."
+                )
+            if not self.SESSION_COOKIE_SECURE:
+                raise RuntimeError(
+                    "FATAL: Production startup aborted — SESSION_COOKIE_SECURE must be true in production."
                 )
 
     @property

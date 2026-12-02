@@ -27,6 +27,7 @@ from app.core.rbac import (
     require_granular_permission,
 )
 from app.core.security import get_current_user, get_user_company_id, require_role, get_user_roles, resolve_company_scope, validate_company_fk
+from app.core.upload_security import verify_attachment_content, verify_audio_content
 from app.core.response import success_response, paginate
 from app.models.company import Branch
 from app.models.enterprise import Project
@@ -174,6 +175,8 @@ async def upload_task_attachment(
                 detail="نوع الملف غير مدعوم. الأنواع المسموحة: الصور (PNG, JPG, WEBP, GIF) والمستندات (PDF, Word, Excel, CSV, TXT, ZIP)."
             )
 
+    verify_attachment_content(ext, content)
+
     file_id = f"att_{uuid.uuid4().hex}{ext}"
     company_folder = os.path.join(ATTACHMENT_UPLOAD_DIR, str(active_cid))
     os.makedirs(company_folder, exist_ok=True)
@@ -276,6 +279,8 @@ async def upload_task_voice_note(
         ext = ".wav"
     elif "mp3" in content_type or "mpeg" in content_type:
         ext = ".mp3"
+
+    verify_audio_content(ext, content)
 
     file_id = f"voice_{uuid.uuid4().hex}{ext}"
     company_folder = os.path.join(VOICE_UPLOAD_DIR, str(active_cid))
